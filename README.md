@@ -46,3 +46,6 @@ The Kokoro voice files are not in this repository because the model is over GitH
 
 ## Note
 Lowkey is for personal use. Spotify's developer rules restrict publishing apps that replace its own player.
+
+## Licence
+MIT, see `LICENSE`. The optional Kokoro voice files have their own licences, listed in `Voice/ABOUT.txt`.
