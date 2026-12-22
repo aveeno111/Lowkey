@@ -1,0 +1,14 @@
+# Local secrets written by `elevenlabs onboard`
+/.env
+.env
+.env.*
+# Built app
+/Lowkey.app/
+# Voice program and model: one file is over GitHub's 100 MB limit (see README)
+/Voice/*
+!/Voice/ABOUT.txt
+# Test recordings and samples
+/elevenlabs-test.mp3
+/host-voice-sample.wav
+/voice-samples.html
+.DS_Store

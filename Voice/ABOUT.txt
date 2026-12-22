@@ -1,0 +1,3 @@
+Voice model: Kokoro 82M (Apache 2.0), compact English package kokoro-int8-en-v0_19.
+Program: sherpa-onnx 1.13.4 (Apache 2.0), with the ONNX Runtime library from sherpa-onnx 2.0.4 (MIT).
+All from github.com/k2-fsa/sherpa-onnx/releases

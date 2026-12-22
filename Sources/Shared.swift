@@ -1,0 +1,63 @@
+import Foundation
+
+struct Track: Identifiable, Hashable, Codable {
+    let uri: String, title: String, artist: String, album: String
+    let durationMs: Int
+    let artworkURL: URL?
+    var id: String { uri }
+}
+
+/// A playlist, an album, or a mix made by Lowkey.
+struct Collection: Identifiable, Hashable, Codable {
+    enum Kind: String, Codable { case playlist, album, mix; var label: String { rawValue.capitalized } }
+    let id: String, uri: String, kind: Kind, title: String, subtitle: String
+    let artworkURL: URL?
+}
+
+struct Page<T> { var items: [T]; var nextOffset: Int? }
+
+struct SearchResults { var tracks: [Track] = []; var albums: [Collection] = []; var playlists: [Collection] = [] }
+
+struct NowPlaying: Equatable {
+    var track: Track
+    var paused: Bool
+    var positionMs: Int
+    var stamp: Date            // when positionMs was measured
+    var shuffle: Bool
+    var repeatMode: Int        // 0 off, 1 context, 2 track
+    func position(at date: Date) -> Int {
+        paused ? positionMs : min(track.durationMs, positionMs + Int(date.timeIntervalSince(stamp) * 1000))
+    }
+}
+
+enum Screen: Hashable { case home, search, liked, playlists, albums, local, collection(Collection), settings }
+
+/// Kept apart from AppModel so dragging the slider redraws only the slider.
+@MainActor final class VolumeState: ObservableObject { @Published var value = Prefs.volume }
+
+struct AppError: LocalizedError { let message: String; var errorDescription: String? { message } }
+
+enum Prefs {
+    static var spotifyClientID: String {
+        get { UserDefaults.standard.string(forKey: "spotifyClientID") ?? "" }
+        set { UserDefaults.standard.set(newValue.trimmingCharacters(in: .whitespacesAndNewlines), forKey: "spotifyClientID") }
+    }
+    static var discordClientID: String {
+        get { UserDefaults.standard.string(forKey: "discordClientID") ?? "" }
+        set { UserDefaults.standard.set(newValue.trimmingCharacters(in: .whitespacesAndNewlines), forKey: "discordClientID") }
+    }
+    /// Playlists and albums last played in Lowkey, newest first. Stored only on this Mac.
+    static var recents: [Collection] {
+        get { UserDefaults.standard.data(forKey: "recents").flatMap { try? JSONDecoder().decode([Collection].self, from: $0) } ?? [] }
+        set { UserDefaults.standard.set(try? JSONEncoder().encode(newValue), forKey: "recents") }
+    }
+    /// URIs of pinned playlists and albums, in the order they were pinned.
+    static var pins: [String] {
+        get { UserDefaults.standard.stringArray(forKey: "pins") ?? [] }
+        set { UserDefaults.standard.set(newValue, forKey: "pins") }
+    }
+    static var volume: Double {
+        get { UserDefaults.standard.object(forKey: "volume") as? Double ?? 0.6 }
+        set { UserDefaults.standard.set(newValue, forKey: "volume") }
+    }
+}
