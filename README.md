@@ -29,7 +29,7 @@ The home page's mixes are put together by Lowkey from your top songs, favourite 
 Open **On this Mac** in the sidebar and choose **Import** to add folders or songs (MP3, M4A, AAC, FLAC, WAV, AIFF). The files stay where they are and are never uploaded.
 
 ## Your host
-**Let your host pick** on the home page plays sets of up to five songs from your mixes and introduces each set out loud. Choose the voice in Settings. ElevenLabs voices (Jessica is the default) need your own API key, pasted in Settings or saved as `ELEVENLABS_API_KEY` in a `.env` file in the same folder as `Lowkey.app`, and the host's lines are sent to ElevenLabs. Without a key, the host uses a simpler voice. The voices made on this Mac use the open Kokoro model and run on your Mac; see `Voice/ABOUT.txt` for sources and licences.
+**Let your host pick** on the home page plays sets of up to five songs from your mixes and introduces each set out loud. Choose the voice in Settings. ElevenLabs voices (Jessica is the default) need your own API key, pasted in Settings or saved as `ELEVENLABS_API_KEY` in a `.env` file in `~/Library/Application Support/Lowkey` or beside `Lowkey.app`, and the host's lines are sent to ElevenLabs. Without a key, the host uses a simpler voice. The voices made on this Mac use the open Kokoro model and run on your Mac; see `Voice/ABOUT.txt` for sources and licences.
 
 ## Audio settings
 Under Settings, **Fade between songs** and **Host volume** work for everything. **Equaliser**, **Even out volume** and **Mono audio** work only for songs on this Mac, because Spotify gives other apps nothing but a volume control.

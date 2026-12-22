@@ -184,7 +184,7 @@ enum Loudness {
     private var key: String? { didSet { hasKey = key != nil } }
     private let store: TokenStore, base: URL, session = SpotifyAuth.makeSession()
 
-    /// True when the key comes from the .env file beside the app rather than from Settings.
+    /// True when the key comes from a .env file rather than from Settings.
     @Published private(set) var fromFile = false
 
     /// A key pasted in Settings wins over the one in `file`.
@@ -194,7 +194,11 @@ enum Loudness {
         if key == nil, let file, let k = Self.key(in: file) { key = k; fromFile = true }
         hasKey = key != nil
     }
-    static var envFile: URL { Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent(".env") }
+    /// Lowkey's own folder first, then beside the app.
+    static var envFile: URL {
+        let own = URL.applicationSupportDirectory.appendingPathComponent("Lowkey/.env")
+        return FileManager.default.fileExists(atPath: own.path) ? own : Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent(".env")
+    }
     static func key(in file: URL) -> String? {
         guard let text = try? String(contentsOf: file, encoding: .utf8) else { return nil }
         for raw in text.split(whereSeparator: \.isNewline) {
@@ -490,7 +494,7 @@ struct HostVoiceRow: View {
             }
             if online, let p = eleven.problem { Text(p).font(.note).foregroundStyle(Ink.accent).fixedSize(horizontal: false, vertical: true) }
             Text(!online ? "This voice is made on your Mac, so nothing is sent anywhere."
-                 : eleven.hasKey ? "Your host's lines, including song, artist and playlist names, are sent to ElevenLabs and use your credits there." + (eleven.fromFile ? " The key comes from the .env file next to Lowkey." : "")
+                 : eleven.hasKey ? "Your host's lines, including song, artist and playlist names, are sent to ElevenLabs and use your credits there." + (eleven.fromFile ? " The key comes from your .env file." : "")
                  : "Until you add a key, your host uses a simpler voice made on your Mac. Your key is kept in your Keychain.")
                 .font(.note).foregroundStyle(Ink.dim).fixedSize(horizontal: false, vertical: true)
         }

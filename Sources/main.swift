@@ -9,7 +9,7 @@ import SwiftUI
     func applicationDidFinishLaunching(_ n: Notification) {
         buildMainMenu()
         let s = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        s.button?.image = NSImage(systemSymbolName: "waveform", accessibilityDescription: "Lowkey")
+        s.button?.image = LowMark.menuIcon
         let menu = NSMenu(); menu.delegate = self; s.menu = menu; status = s
         showWindow()
     }

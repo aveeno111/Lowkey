@@ -240,21 +240,39 @@ private struct Avatar: View {
     }
 }
 
-/// Lowkey's mark, the same as the app icon: a half disc resting on two shortening lines.
-private struct LowMark: View {
+/// Lowkey's mark, the same as the app icon: a sun with three waves across it.
+struct LowMark: View {
     var body: some View {
         Canvas { g, s in
-            let u = s.width / 20, ink = GraphicsContext.Shading.color(Ink.accent)
-            g.fill(Path { p in
-                p.addArc(center: CGPoint(x: 10 * u, y: 10.5 * u), radius: 7.5 * u, startAngle: .degrees(180), endAngle: .degrees(0), clockwise: false)
-                p.closeSubpath()
-            }, with: ink)
-            for (half, y) in [(5.0, 12.5), (2.5, 16.0)] {
-                g.fill(Path(roundedRect: CGRect(x: (10 - half) * u, y: y * u, width: half * 2 * u, height: 2 * u), cornerRadius: u), with: ink)
-            }
+            let u = s.width / 20
+            g.fill(Path(ellipseIn: CGRect(x: 0.5 * u, y: 0.5 * u, width: 19 * u, height: 19 * u)), with: .color(Ink.accent))
+            for w in Self.waves { g.stroke(Path(Self.wave(w, u)), with: .color(.black), style: StrokeStyle(lineWidth: 1.7 * u, lineCap: .round)) }
         }
         .accessibilityHidden(true)
     }
+
+    /// Lowkey's logo on a 20-point grid: a sun with three waves. Half width, height on the grid, swell.
+    static let waves: [(half: CGFloat, y: CGFloat, swell: CGFloat)] = [(6.1, 6.6, 2.2), (4.9, 10.3, 1.8), (3.6, 13.8, 1.4)]
+    static func wave(_ w: (half: CGFloat, y: CGFloat, swell: CGFloat), _ u: CGFloat) -> CGPath {
+        let p = CGMutablePath(), h = w.half, y = w.y
+        p.move(to: CGPoint(x: (10 - h) * u, y: y * u))
+        p.addQuadCurve(to: CGPoint(x: 10 * u, y: y * u), control: CGPoint(x: (10 - h / 2) * u, y: (y - w.swell) * u))
+        p.addQuadCurve(to: CGPoint(x: (10 + h) * u, y: y * u), control: CGPoint(x: (10 + h / 2) * u, y: (y + w.swell) * u))
+        return p
+    }
+    /// One colour, with the waves cut out, so the menu bar can tint it.
+    static let menuIcon: NSImage = {
+        let i = NSImage(size: NSSize(width: 18, height: 18), flipped: true) { r in
+            guard let c = NSGraphicsContext.current?.cgContext else { return false }
+            let u = r.width / 20
+            c.fillEllipse(in: CGRect(x: u, y: u, width: 18 * u, height: 18 * u))
+            c.setBlendMode(.clear); c.setLineCap(.round); c.setLineWidth(1.7 * u)
+            for w in waves { c.addPath(wave(w, u)); c.strokePath() }
+            return true
+        }
+        i.isTemplate = true; i.accessibilityDescription = "Lowkey"
+        return i
+    }()
 }
 
 // MARK: shared pieces
