@@ -79,7 +79,7 @@ struct KeychainTokenStore: TokenStore {
 
 @MainActor final class SpotifyAuth {
     nonisolated static let redirectURI = "lowkey-player://callback"
-    nonisolated static let scopes = "streaming user-read-email user-read-private user-read-playback-state user-modify-playback-state user-library-read user-library-modify playlist-read-private playlist-read-collaborative user-top-read"
+    nonisolated static let scopes = "streaming user-read-email user-read-private user-read-playback-state user-modify-playback-state user-library-read user-library-modify playlist-read-private playlist-read-collaborative playlist-modify-private playlist-modify-public user-top-read"
 
     let session: URLSession
     private let store: TokenStore
@@ -294,18 +294,50 @@ struct KeychainTokenStore: TokenStore {
 // MARK: - Web API
 
 @MainActor final class SpotifyAPI {
-    private enum Purpose { case general, player, playlist }
+    private enum Purpose { case general, player, playlist, edit }
     private static let pageSize = 50, listCap = 500
 
     private let auth: SpotifyAuth
     init(auth: SpotifyAuth) { self.auth = auth }
 
-    func profile() async throws -> (name: String, picture: URL?) {
+    func profile() async throws -> (id: String, name: String, picture: URL?) {
         let me = try await get("/me")
-        return (me["display_name"].string ?? me["id"].string ?? "", Self.artwork(me["images"]))
+        return (me["id"].string ?? "", me["display_name"].string ?? me["id"].string ?? "", Self.artwork(me["images"]))
     }
 
-    func playlists() async throws -> [Collection] { try await all("/me/playlists", Self.playlist) }
+    /// A playlist in the library, with whose it is.
+    struct Owned: Identifiable { let item: Collection, owner: String, shared: Bool; var id: String { item.uri } }
+    func playlists() async throws -> [Owned] {
+        try await all("/me/playlists") { j in Self.playlist(j).map { Owned(item: $0, owner: j["owner"]["id"].string ?? "", shared: j["collaborative"].bool ?? false) } }
+    }
+
+    // MARK: changing playlists
+    func add(_ uri: String, to playlist: Collection) async throws {
+        try await send("POST", "/playlists/\(percentEncode(playlist.id))/items", body: ["uris": [uri]], purpose: .edit)
+    }
+    func remove(_ uri: String, from playlist: Collection) async throws {
+        try await send("DELETE", "/playlists/\(percentEncode(playlist.id))/items", body: ["items": [["uri": uri]]], purpose: .edit)
+    }
+    /// Private, until the listener changes it in Spotify.
+    func createPlaylist(_ name: String) async throws -> Collection {
+        let made = JSON(try await send("POST", "/me/playlists", body: ["name": name, "public": false], purpose: .edit))
+        guard let c = Self.playlist(made) else { throw Self.unreadable }
+        return c
+    }
+
+    // MARK: one song, one artist
+    func track(_ id: String) async throws -> Track {
+        guard let t = Self.track(try await get("/tracks/\(percentEncode(id))")) else { throw Self.unreadable }
+        return t
+    }
+    func artist(_ id: String) async throws -> Artist {
+        let j = try await get("/artists/\(percentEncode(id))")
+        guard let name = j["name"].string else { throw Self.unreadable }
+        return Artist(id: id, name: name, artworkURL: Self.artwork(j["images"]))
+    }
+    func addToQueue(_ uri: String, device: String) async throws {
+        try await send("POST", "/me/player/queue", [("uri", uri), ("device_id", device)], purpose: .player)
+    }
     func savedAlbums() async throws -> [Collection] { try await all("/me/albums") { Self.album($0["album"]) } }
 
     func likedTracks(offset: Int) async throws -> Page<Track> {
@@ -333,6 +365,21 @@ struct KeychainTokenStore: TokenStore {
                              playlists: Self.unique(r["playlists"]["items"].array.compactMap(Self.playlist)))
     }
 
+    /// The Spotify version of a chart song: by its recording code, otherwise by name.
+    func find(_ s: ChartSong) async throws -> Track? {
+        if let code = s.isrc {
+            let r = try await get("/search", [("q", "isrc:\(code)"), ("type", "track"), ("limit", "3")])
+            if let t = r["tracks"]["items"].array.filter({ $0["is_playable"].bool != false }).compactMap({ Self.track($0) }).first { return t }
+        }
+        func bare(_ x: String) -> String { Crate.plain(x.components(separatedBy: " [")[0]).replacingOccurrences(of: "\"", with: "") }
+        let title = bare(s.title), artist = bare(s.artist)
+        guard !title.isEmpty else { return nil }
+        let r = try await get("/search", [("q", "track:\"\(title)\" artist:\"\(artist)\""), ("type", "track"), ("limit", "10")])
+        return r["tracks"]["items"].array.filter { $0["is_playable"].bool != false }.compactMap { Self.track($0) }
+            .filter { t in bare(t.title) == title && (t.artists ?? []).contains { let n = bare($0.name); return n == artist || artist.hasPrefix(n + " & ") } }
+            .min { s.seconds > 0 && abs($0.durationMs - s.seconds * 1000) < abs($1.durationMs - s.seconds * 1000) }        // unknown length: Spotify's first
+    }
+
     func play(contextURI: String, trackURI: String?, device: String) async throws {
         var body: [String: Any] = ["context_uri": contextURI]
         if let trackURI { body["offset"] = ["uri": trackURI] }
@@ -348,8 +395,8 @@ struct KeychainTokenStore: TokenStore {
     func topTracks(_ range: String) async throws -> [Track] {
         Self.unique(try await get("/me/top/tracks", [("time_range", range), ("limit", "50")])["items"].array.compactMap { Self.track($0) })
     }
-    func topArtists() async throws -> [Artist] {
-        try await get("/me/top/artists", [("time_range", "medium_term"), ("limit", "10")])["items"].array.compactMap { j in
+    func topArtists(_ range: String = "medium_term", limit: Int = 10) async throws -> [Artist] {
+        try await get("/me/top/artists", [("time_range", range), ("limit", "\(limit)")])["items"].array.compactMap { j in
             guard let id = j["id"].string, let name = j["name"].string else { return nil }
             return Artist(id: id, name: name, artworkURL: Self.artwork(j["images"]))
         }
@@ -364,6 +411,11 @@ struct KeychainTokenStore: TokenStore {
         try await get("/artists/\(percentEncode(a.id))/albums", [("include_groups", "album,single"), ("limit", "10")])["items"].array.compactMap { j in
             Self.album(j).map { (j["release_date"].string ?? "", $0) }
         }
+    }
+    /// Records by other people that this artist is on: compilations, soundtracks, guest spots.
+    func sharedRecords(_ artist: String, offset: Int) async throws -> (items: [Collection], total: Int) {
+        let j = try await get("/artists/\(percentEncode(artist))/albums", [("include_groups", "appears_on"), ("limit", "10"), ("offset", "\(offset)")])
+        return (j["items"].array.compactMap(Self.album), j["total"].int ?? 0)
     }
     /// Fifty liked songs from a random place in the library.
     func likedSample(avoiding: Set<String>) async throws -> [Track] {
@@ -424,8 +476,8 @@ struct KeychainTokenStore: TokenStore {
         return result
     }
 
-    private func all(_ path: String, _ parse: (JSON) -> Collection?) async throws -> [Collection] {
-        var found: [Collection] = [], offset: Int? = 0
+    private func all<T: Identifiable>(_ path: String, _ parse: (JSON) -> T?) async throws -> [T] {
+        var found: [T] = [], offset: Int? = 0
         while let start = offset, start < Self.listCap {
             let page = try await rawPage(path, offset: start)
             found += page.items.compactMap(parse)
@@ -448,7 +500,9 @@ struct KeychainTokenStore: TokenStore {
         return Track(uri: uri, title: title, artist: artists(j),
                      album: album?.title ?? j["album"]["name"].string ?? "",
                      durationMs: j["duration_ms"].int ?? 0,
-                     artworkURL: album != nil ? album?.artworkURL : artwork(j["album"]["images"]))
+                     artworkURL: album != nil ? album?.artworkURL : artwork(j["album"]["images"]),
+                     albumID: album?.id ?? j["album"]["id"].string,
+                     artists: j["artists"].array.compactMap { a in a["id"].string.flatMap { id in a["name"].string.map { ArtistRef(id: id, name: $0) } } })
     }
 
     private static func playlist(_ j: JSON) -> Collection? {
@@ -519,6 +573,10 @@ struct KeychainTokenStore: TokenStore {
             return AppError(message: "Spotify didn't accept your sign-in. Try signing out and back in.")
         case (403, .playlist):
             return AppError(message: "Spotify won't share this playlist's songs. It may only allow playlists you own or collaborate on, or your account may not be on the Spotify app's user list.")
+        case (403, .edit) where error["message"].string?.localizedCaseInsensitiveContains("scope") == true:
+            return AppError(message: "Lowkey doesn't have permission to change your playlists yet. Sign out in Settings, then sign in again.")
+        case (403, .edit):
+            return AppError(message: "Spotify didn't allow that change. You can only change playlists you own or collaborate on.")
         case (403, _):
             return AppError(message: "Spotify refused this. It needs a Premium account, and your account must be on the Spotify app's user list.")
         case (404, .player):

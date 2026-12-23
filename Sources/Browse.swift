@@ -29,7 +29,6 @@ struct HomePage: View {
                     .readWidth($width)
                 }
                 .padding(.horizontal, margin)
-                HostCard(model: model, host: model.host).padding(.horizontal, margin)
                 if let p = model.picks {
                     if !p.mixes.isEmpty { Shelf(model: model, title: "Made from your listening", items: p.mixes.map(\.cover)) }
                     if !model.recents.isEmpty { Shelf(model: model, title: "Recently played", items: model.recents) }
@@ -165,7 +164,7 @@ private struct CoverCard: View {
 
     private func open() { model.open(.collection(item)) }
     var body: some View {
-        let playing = model.now != nil && model.playingCollection == item, active = hover || focused || playFocused
+        let playing = model.now != nil && model.playingCollection?.uri == item.uri, active = hover || focused || playFocused
         Button(action: open) {
             VStack(alignment: .leading, spacing: 3) {
                 Artwork(url: item.artworkURL, seed: item.title, px: 400)
@@ -213,6 +212,7 @@ struct GridPage: View {
     @ObservedObject var model: AppModel
     let title: String
     let items: [Collection]
+    var back = false
     @State private var filter = ""
 
     var body: some View {
@@ -220,6 +220,7 @@ struct GridPage: View {
         let shown = q.isEmpty ? items : items.filter { $0.title.localizedStandardContains(q) || $0.subtitle.localizedStandardContains(q) }
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
+                if back { BackLink(model: model) }
                 HStack(alignment: .center, spacing: 16) {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(title).font(.page).lineLimit(1).accessibilityAddTraits(.isHeader)
@@ -229,7 +230,7 @@ struct GridPage: View {
                         }
                     }
                     Spacer(minLength: 0)
-                    if !items.isEmpty { Field(text: $filter, prompt: "Filter \(noun)", symbol: "line.3.horizontal.decrease", height: 34).frame(minWidth: 110, maxWidth: 220) }
+                    if !items.isEmpty { SearchField(text: $filter, prompt: "Filter \(noun)", symbol: "line.3.horizontal.decrease", height: 34).frame(minWidth: 110, maxWidth: 220) }
                 }
                 if items.isEmpty { EmptyLibrary(model: model, what: noun).padding(.horizontal, -margin) } else if shown.isEmpty {
                     Notice(symbol: "line.3.horizontal.decrease", title: "No matching \(noun)", text: "Nothing here matches \"\(q)\".") {
@@ -242,6 +243,67 @@ struct GridPage: View {
                 }
             }
             .padding(margin)
+        }
+    }
+}
+
+// MARK: artist
+struct ArtistPage: View {
+    @ObservedObject var model: AppModel
+    let artist: Artist
+    @State private var full: Artist?
+    @State private var songs: [Track] = []
+    @State private var releases: [Collection] = []
+    @State private var problem: String?
+    @State private var tries = 0
+    @State private var streams: [String: Int]?          // nil until they arrive
+    private var ready: Bool { full != nil }
+
+    var body: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 0) {
+                BackLink(model: model).padding(.horizontal, margin).padding(.top, 20)
+                HStack(spacing: 22) {
+                    Artwork(url: full?.artworkURL, seed: artist.name, side: 132, radius: 66)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Artist").font(.system(size: 12, weight: .semibold)).foregroundStyle(Ink.dim)
+                        Text(artist.name).font(.hero).lineLimit(2).minimumScaleFactor(0.6).help(artist.name).accessibilityAddTraits(.isHeader)
+                        Button { if let t = songs.first { model.play(t, from: songs) } } label: { Label("Play", systemImage: "play.fill") }
+                            .buttonStyle(PillButton(primary: true)).disabled(songs.isEmpty).padding(.top, 6)
+                    }
+                }
+                .padding(margin)
+                if let problem {
+                    Notice(symbol: "wifi.exclamationmark", title: "This artist did not load", text: problem) { Button("Try again") { self.problem = nil; tries += 1 }.buttonStyle(PillButton()) }
+                } else if !ready {
+                    Text("Loading").font(.item).foregroundStyle(Ink.dim).padding(.horizontal, margin)
+                } else if songs.isEmpty && releases.isEmpty {
+                    Text("Spotify didn't list anything for this artist.").font(.item).foregroundStyle(Ink.dim).padding(.horizontal, margin)
+                }
+                if !songs.isEmpty {
+                    Text("Songs").font(.section).accessibilityAddTraits(.isHeader).padding(.horizontal, margin).padding(.bottom, 4)
+                    StreamHeadings().padding(.horizontal, 16)
+                    ForEach(Array(songs.enumerated()), id: \.element.uri) { i, t in TrackRow(model: model, track: t, index: i + 1, showStreams: true, streams: streams?[t.uri]) { model.play(t, from: songs) }.padding(.horizontal, 16) }
+                    if let streams {
+                        Text(streams.isEmpty ? "Stream counts aren't available for this artist." : "Total Spotify streams, from kworb.net. Updated daily.").font(.system(size: 11)).foregroundStyle(Ink.dim).padding(.horizontal, margin).padding(.top, 8)
+                    }
+                }
+                if !releases.isEmpty {
+                    Text("Albums and singles").font(.section).accessibilityAddTraits(.isHeader).padding(.horizontal, margin).padding(.top, 28).padding(.bottom, 14)
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 150, maximum: 220), spacing: 18, alignment: .top)], alignment: .leading, spacing: 24) {
+                        ForEach(releases, id: \.uri) { CoverCard(model: model, item: $0) }
+                    }
+                    .padding(.horizontal, margin)
+                }
+            }
+            .padding(.bottom, 24)
+        }
+        .task(id: tries) {
+            do {
+                let d = try await model.details(of: artist)
+                if !Task.isCancelled { (full, songs, releases) = (d.artist, d.songs, d.releases) }
+                if let n = await model.streams(of: d.songs, by: artist), !Task.isCancelled { streams = n }
+            } catch { if !Task.isCancelled { problem = error.localizedDescription } }
         }
     }
 }
@@ -274,7 +336,7 @@ struct SearchPage: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 14) {
-                Field(text: $query, prompt: "Songs, artists, albums or playlists", symbol: "magnifyingglass", height: 42).focused($focused).frame(maxWidth: 480)
+                SearchField(text: $query, prompt: "Songs, artists, albums or playlists", symbol: "magnifyingglass", height: 42).focused($focused).frame(maxWidth: 480)
                 if pending && !isEmpty { Text("Searching").font(.note).foregroundStyle(Ink.dim).fixedSize() }
                 Spacer(minLength: 0)
             }
@@ -336,7 +398,7 @@ struct SearchPage: View {
 }
 
 // MARK: pieces
-private struct Field: View {
+struct SearchField: View {
     @Binding var text: String
     let prompt: String, symbol: String, height: CGFloat
     @FocusState private var focused: Bool
@@ -353,7 +415,7 @@ private struct Field: View {
     }
 }
 
-private struct Notice<Actions: View>: View {
+struct Notice<Actions: View>: View {
     let symbol: String, title: String, text: String
     @ViewBuilder let actions: Actions
     var body: some View {
@@ -400,6 +462,7 @@ private extension View {
                 Divider()
                 Button("Open") { model.open(.collection(item)) }
                 if model.canPin(item) { Button(model.isPinned(item) ? "Unpin from sidebar" : "Pin to top of sidebar") { model.togglePin(item) } }
+                FolderMenu(model: model, item: item)
             }
             .accessibilityAction(named: "Play") { model.play(item) }
             .accessibilityAction(named: "Shuffle") { model.play(item, shuffled: true) }

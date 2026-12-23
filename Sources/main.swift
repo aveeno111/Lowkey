@@ -1,16 +1,18 @@
 import AppKit
 import SwiftUI
 
-@MainActor final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate {
+@MainActor final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let model = AppModel(demo: CommandLine.arguments.contains("--demo"))
     private var window: NSWindow?
     private var status: NSStatusItem?
+    private lazy var panel = MenuPanel(model: model) { [weak self] in self?.showWindow() }
 
     func applicationDidFinishLaunching(_ n: Notification) {
-        buildMainMenu()
+        buildMainMenu(); model.dress()
         let s = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         s.button?.image = LowMark.menuIcon
-        let menu = NSMenu(); menu.delegate = self; s.menu = menu; status = s
+        s.button?.toolTip = "Lowkey"; s.button?.target = self; s.button?.action = #selector(iconPressed)
+        s.button?.sendAction(on: [.leftMouseDown, .rightMouseDown]); status = s
         showWindow()
     }
 
@@ -19,7 +21,6 @@ import SwiftUI
             let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1120, height: 720),
                              styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
             w.title = "Lowkey"; w.isReleasedWhenClosed = false; w.delegate = self
-            w.appearance = NSAppearance(named: .darkAqua)
             w.contentView = NSHostingView(rootView: RootView(model: model))
             w.contentMinSize = NSSize(width: 900, height: 600)
             w.center(); w.setFrameAutosaveName("main")
@@ -43,20 +44,10 @@ import SwiftUI
         return true
     }
 
-    func menuNeedsUpdate(_ menu: NSMenu) {
-        menu.removeAllItems()
-        func add(_ t: String, _ a: Selector?) { let i = menu.addItem(withTitle: t, action: a, keyEquivalent: ""); i.target = self }
-        if let n = model.now {
-            add("\(n.track.title) - \(n.track.artist)", nil)
-            add(n.paused ? "Play" : "Pause", #selector(toggle)); add("Next", #selector(nextTrack)); add("Previous", #selector(previousTrack))
-            menu.addItem(.separator())
-        }
-        add("Open Lowkey", #selector(showWindow))
-        menu.addItem(withTitle: "Quit Lowkey", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
-    }
-    @objc func toggle() { model.togglePlay() }
-    @objc func nextTrack() { model.next() }
-    @objc func previousTrack() { model.previous() }
+    @objc func iconPressed() { if let b = status?.button { panel.toggle(from: b) } }
+    @objc func goBack() { model.goBack() }
+    @objc func foldSidebar() { model.sidebarFolded.toggle() }
+    @objc func showLyrics() { if model.signedIn { model.lyricsOpen.toggle() } }
 
     private func buildMainMenu() {
         let main = NSMenu()
@@ -68,6 +59,7 @@ import SwiftUI
         sub("Lowkey", [("Hide Lowkey", #selector(NSApplication.hide(_:)), "h"), ("Quit Lowkey", #selector(NSApplication.terminate(_:)), "q")])
         sub("Edit", [("Undo", Selector(("undo:")), "z"), ("Cut", #selector(NSText.cut(_:)), "x"), ("Copy", #selector(NSText.copy(_:)), "c"),
                      ("Paste", #selector(NSText.paste(_:)), "v"), ("Select All", #selector(NSText.selectAll(_:)), "a")])
+        sub("View", [("Back", #selector(goBack), "["), ("Show or Hide Sidebar", #selector(foldSidebar), "b"), ("Show or Hide Lyrics", #selector(showLyrics), "l")])
         sub("Window", [("Close", #selector(NSWindow.performClose(_:)), "w"), ("Minimize", #selector(NSWindow.performMiniaturize(_:)), "m")])
         NSApp.mainMenu = main
     }

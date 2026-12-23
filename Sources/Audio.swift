@@ -188,8 +188,8 @@ struct AudioSettings: View {
                     Text(audio.fade == 0 ? "Off" : "\(Int(audio.fade)) s").font(.item).monospacedDigit().foregroundStyle(Ink.text).frame(width: 34, alignment: .trailing)
                 }
             }
-            row("Host volume", "How loud your host is compared with the music.") {
-                Picker("Host volume", selection: $audio.hostLevel) { Text("Quieter").tag(0.6); Text("Normal").tag(1.0); Text("Louder").tag(1.6) }.pickerStyle(.segmented).labelsHidden().fixedSize()
+            row("DJ volume", "How loud your DJ is compared with the music.") {
+                Picker("DJ volume", selection: $audio.hostLevel) { Text("Quieter").tag(0.6); Text("Normal").tag(1.0); Text("Louder").tag(1.6) }.pickerStyle(.segmented).labelsHidden().fixedSize()
             }
             row("Streaming quality", "Spotify sets this for players like Lowkey, and it can't be changed here.") { Text("Automatic").font(.item).foregroundStyle(Ink.text) }
             Rectangle().fill(Ink.line).frame(height: 1)
@@ -241,7 +241,7 @@ private struct BandBar: View {
         VStack(spacing: 6) {
             Text(gain == 0 ? "0" : String(format: "%+.0f", gain)).font(.system(size: 11, weight: .semibold)).monospacedDigit().foregroundStyle(gain == 0 ? Ink.dim : Ink.text)
             ZStack(alignment: .top) {
-                Capsule().fill(Color.white.opacity(0.14)).frame(width: 4, height: tall)
+                Capsule().fill(Ink.track).frame(width: 4, height: tall)
                 Capsule().fill(Ink.accent).frame(width: 4, height: abs(y - tall / 2)).offset(y: min(y, tall / 2))
                 Rectangle().fill(Ink.dim.opacity(0.6)).frame(width: 12, height: 1).offset(y: tall / 2)
                 Circle().fill(Ink.text).frame(width: 16, height: 16).offset(y: y - 8)

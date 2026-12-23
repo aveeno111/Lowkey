@@ -122,7 +122,7 @@ extension Track {
     private let audio: AudioPrefs
     private var levels: [String: Double] = [:]        // corrections already measured
     private var gain = 1.0
-    private var list: [Track] = [], order: [Int] = [], at = 0
+    private var list: [Track] = [], order: [Int] = [], at = 0, lined = 0
     private var shuffle = false, repeatMode = 0, volume: Double
     private var commands: [(MPRemoteCommand, Any)] = []
     private var activity: NSObjectProtocol?
@@ -146,6 +146,7 @@ extension Track {
         active = true; started = Date(); takeKeys(); load(playing: true)
     }
     private func arrange(first: Int) {
+        lined = 0
         if shuffle { order = [first] + list.indices.filter { $0 != first }.shuffled(); at = 0 } else { order = Array(list.indices); at = first }
     }
     private func load(playing: Bool, tries: Int = 0) {
@@ -164,16 +165,21 @@ extension Track {
             if at + 1 < order.count, tries < 20 { at += 1; load(playing: playing, tries: tries + 1) } else { player = nil; report() }
         }
     }
+    /// Plays after the current song, behind anything else queued by hand.
+    func enqueue(_ t: Track) {
+        guard active, t.isLocal else { return }
+        list.append(t); order.insert(list.count - 1, at: min(order.count, at + 1 + lined)); lined += 1; report()
+    }
     func toggle() { guard let p = player else { return }; if p.isPlaying { p.pause() } else { p.play() }; report() }
     func next() { step(auto: false) }
     private func step(auto: Bool) {
         if auto && repeatMode == 2 { load(playing: true) }
-        else if at + 1 < order.count { at += 1; load(playing: true) }
+        else if at + 1 < order.count { at += 1; lined = max(0, lined - 1); load(playing: true) }
         else if repeatMode == 1 { arrange(first: shuffle ? Int.random(in: list.indices) : 0); load(playing: true) }
         else { load(playing: false) }
     }
     func previous() {
-        if (player?.currentTime ?? 0) > 3 || at == 0 { seek(0) } else { at -= 1; load(playing: true) }
+        if (player?.currentTime ?? 0) > 3 || at == 0 { seek(0) } else { at -= 1; lined = 0; load(playing: true) }
     }
     func seek(_ ms: Int) { player?.currentTime = min(Double(ms) / 1000, max(0, (player?.duration ?? 0) - 0.05)); report() }
     func setVolume(_ v: Double) { volume = v; player?.volume = v * gain }
@@ -215,6 +221,28 @@ extension Track {
     }
 }
 
+// MARK: settings
+/// Your own music in Settings: what's imported, adding more, and the way to the songs.
+struct LocalSettings: View {
+    let model: AppModel
+    @ObservedObject var library: LocalLibrary
+    var body: some View {
+        let n = library.tracks.count
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(library.scanning ? "Reading your music" : n == 0 ? "No songs imported yet" : "\(n) \(n == 1 ? "song" : "songs") imported").font(.item).foregroundStyle(Ink.text)
+                Text("Play your own music files in Lowkey. They stay where they are and are never uploaded.").fixedSize(horizontal: false, vertical: true)
+            }
+            if !library.missing.isEmpty, !library.scanning { Text("Some imported music can't be found. Is its drive connected?").foregroundStyle(Ink.accent) }
+            HStack(spacing: 10) {
+                if n > 0 { Button { model.open(.local) } label: { Label("Show songs", systemImage: "music.note.list") }.buttonStyle(PillButton(primary: true)) }
+                Button { library.choose() } label: { Label("Import", systemImage: "folder.badge.plus") }.buttonStyle(PillButton(primary: n == 0))
+                if !library.sources.isEmpty { LocalManage(library: library) }
+            }
+        }
+    }
+}
+
 // MARK: page
 struct LocalPage: View {
     @ObservedObject var model: AppModel
@@ -226,6 +254,7 @@ struct LocalPage: View {
         let shown = q.isEmpty ? library.tracks : library.tracks.filter { $0.title.localizedStandardContains(q) || $0.artist.localizedStandardContains(q) || $0.album.localizedStandardContains(q) }
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
+                BackLink(model: model).padding(.horizontal, 24).padding(.top, 20)
                 HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 3) {
                         Text("On this Mac").font(.page).accessibilityAddTraits(.isHeader)
@@ -237,9 +266,9 @@ struct LocalPage: View {
                         Button { model.playLocal(shown, shuffled: true) } label: { Label("Shuffle", systemImage: "shuffle") }.buttonStyle(PillButton()).disabled(shown.isEmpty)
                     }
                     Button { library.choose() } label: { Label("Import", systemImage: "folder.badge.plus") }.buttonStyle(PillButton(primary: true))
-                    if !library.sources.isEmpty { manage }
+                    if !library.sources.isEmpty { LocalManage(library: library) }
                 }
-                .padding(.horizontal, 24).padding(.top, 24).padding(.bottom, 14)
+                .padding(.horizontal, 24).padding(.top, 14).padding(.bottom, 14)
                 if !library.missing.isEmpty, !library.scanning {
                     Label(library.missing.count == 1 ? "\((library.missing[0] as NSString).lastPathComponent) can't be found. Is its drive connected?" : "\(library.missing.count) imports can't be found. Is their drive connected?", systemImage: "exclamationmark.triangle")
                         .font(.note).foregroundStyle(Ink.accent).padding(.horizontal, 24).padding(.bottom, 12)
@@ -264,7 +293,11 @@ struct LocalPage: View {
         }
     }
 
-    private var manage: some View {
+}
+
+struct LocalManage: View {
+    @ObservedObject var library: LocalLibrary
+    var body: some View {
         let songs = library.sources.filter(LocalLibrary.isSong), folders = library.sources.filter { !LocalLibrary.isSong($0) }
         return Menu {
             Button("Check for new songs") { library.scan() }.disabled(library.scanning)

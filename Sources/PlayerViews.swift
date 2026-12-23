@@ -12,14 +12,16 @@ struct PlayerBar: View {
         CentredBar {
             current
             VStack(spacing: 3) {
-                transport
-                SeekRow(model: model, now: model.now, ticking: ticking).id(model.now?.track.uri)
+                Transport(model: model)
+                if onAir { LiveRow(on: model.now?.paused == false, connected: model.now?.paused == false && (model.radio.connected || model.demo)) } else { SeekRow(model: model, now: model.now, ticking: ticking).id(model.now?.track.uri) }
             }
             .disabled(!model.canControl || model.now == nil)
             HStack(spacing: 6) {
                 HostSwitch(model: model, host: model.host)
+                IconButton(symbol: "quote.bubble", label: model.lyricsOpen ? "Hide lyrics" : "Show lyrics", size: 15, box: 32, on: model.lyricsOpen) { model.lyricsOpen.toggle() }
+                    .background(model.lyricsOpen ? Ink.track : .clear, in: Circle())
                 IconButton(symbol: "list.bullet.rectangle", label: model.queueOpen ? "Hide queue" : "Show queue", size: 15, box: 32, on: model.queueOpen) { model.queueOpen.toggle() }
-                    .background(model.queueOpen ? Color.white.opacity(0.1) : .clear, in: Circle())
+                    .background(model.queueOpen ? Ink.track : .clear, in: Circle())
                 VolumeControl(model: model, volume: model.volume).disabled(!model.canControl)
             }
             .fixedSize().padding(.trailing, 20)
@@ -28,6 +30,7 @@ struct PlayerBar: View {
         .background { backdrop }
     }
 
+    private var onAir: Bool { model.now?.track.isRadio == true }
     /// The artwork's own colours, strongest beside the cover and gone well before the volume control.
     private var backdrop: some View {
         ZStack {
@@ -42,13 +45,15 @@ struct PlayerBar: View {
     private var current: some View {
         HStack(spacing: 14) {
             if let t = model.now?.track {
-                Artwork(url: t.artworkURL, seed: t.title, side: Self.height, radius: 0)
+                Group { if onAir, model.radioSong == nil, let s = model.radio.station { StationArt(station: s, side: Self.height) } else { Artwork(url: t.artworkURL, seed: t.title, side: Self.height, radius: 0) } }.contentShape(Rectangle()).contextMenu { SongMenu(model: model, track: t) }
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(t.title).font(.system(size: 15, weight: .bold)).lineLimit(2).help(t.title)
-                    Text(model.canControl ? t.artist : "Starting player").font(.system(size: 13)).foregroundStyle(Ink.text.opacity(0.75)).lineLimit(1).help(t.artist)
+                    ScrollingText(text: t.title, font: .systemFont(ofSize: 15, weight: .bold), color: Ink.text).help(t.title)
+                    if model.canControl { ArtistLine(model: model, track: t, size: 13, color: Ink.text.opacity(0.75)) }
+                    else { ScrollingText(text: "Starting player", font: .systemFont(ofSize: 13), color: Ink.text.opacity(0.75)) }
                 }
-                .accessibilityElement(children: .combine)
-                SaveButton(model: model, track: t, size: 15, box: 32)
+                .contentShape(Rectangle()).contextMenu { SongMenu(model: model, track: t) }
+                .accessibilityElement(children: .ignore).accessibilityLabel("\(t.title), \(t.artist)").artistAction(model, t)
+                SaveButton(model: model, track: (onAir ? model.radioSong : nil) ?? t, size: 15, box: 32)
             } else {
                 Rectangle().fill(Ink.raised).frame(width: Self.height, height: Self.height)
                     .overlay { Image(systemName: "music.note").font(.system(size: 26)).foregroundStyle(Ink.dim) }.accessibilityHidden(true)
@@ -60,22 +65,26 @@ struct PlayerBar: View {
             }
         }
     }
+}
 
-    private var transport: some View {
-        let shuffle = model.now?.shuffle ?? false, mode = model.now?.repeatMode ?? 0, paused = model.now?.paused ?? true
+/// Shuffle, previous, play, next, repeat.
+struct Transport: View {
+    @ObservedObject var model: AppModel
+    var body: some View {
+        let onAir = model.now?.track.isRadio == true, shuffle = model.now?.shuffle ?? false, mode = model.now?.repeatMode ?? 0, paused = model.now?.paused ?? true
         return HStack(spacing: 10) {
-            IconButton(symbol: "shuffle", label: shuffle ? "Turn shuffle off" : "Turn shuffle on", size: 14, box: 32, on: shuffle) { model.toggleShuffle() }
-            IconButton(symbol: "backward.fill", label: "Previous", size: 16, box: 34) { model.previous() }
+            IconButton(symbol: "shuffle", label: shuffle ? "Turn shuffle off" : "Turn shuffle on", size: 14, box: 32, on: shuffle) { model.toggleShuffle() }.disabled(onAir)
+            IconButton(symbol: "backward.fill", label: onAir ? "Previous station" : "Previous", size: 16, box: 34) { model.previous() }
             PlayButton(paused: paused) { model.togglePlay() }
-            IconButton(symbol: "forward.fill", label: "Next", size: 16, box: 34) { model.next() }
-            IconButton(symbol: mode == 2 ? "repeat.1" : "repeat", label: ["Repeat is off", "Repeating all", "Repeating this song"][min(2, max(0, mode))], size: 14, box: 32, on: mode != 0) { model.cycleRepeat() }
+            IconButton(symbol: "forward.fill", label: onAir ? "Next station" : "Next", size: 16, box: 34) { model.next() }
+            IconButton(symbol: mode == 2 ? "repeat.1" : "repeat", label: ["Repeat is off", "Repeating all", "Repeating this song"][min(2, max(0, mode))], size: 14, box: 32, on: mode != 0) { model.cycleRepeat() }.disabled(onAir)
         }
     }
 }
 
 /// Three parts, with the middle one always exactly in the middle of the bar, whatever is beside it.
 struct CentredBar: Layout {
-    var gap: CGFloat = 20, leastSide: CGFloat = 270, widest: CGFloat = 560, least: CGFloat = 270
+    var gap: CGFloat = 20, leastSide: CGFloat = 330, widest: CGFloat = 560, least: CGFloat = 270
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
         proposal.replacingUnspecifiedDimensions(by: CGSize(width: 860, height: PlayerBar.height))
     }
@@ -100,7 +109,7 @@ private struct HostSwitch: View {
     var body: some View {
         if host.active {
             let swap = hover && !host.speaking
-            let title = host.speaking ? "Your host is up next" : "Your host is on. Click for a different set"
+            let title = host.speaking ? "DJ is up next" : "DJ is on. Click for a different set"
             Button { model.changeSet() } label: {
                 ZStack {
                     SoundBars(moving: !still && (host.speaking || model.now?.paused == false), color: accent).frame(width: 18, height: 16).opacity(swap ? 0 : 1)
@@ -118,7 +127,7 @@ private struct HostSwitch: View {
 struct SoundBars: NSViewRepresentable {
     let moving: Bool, color: Color
     func makeNSView(context: Context) -> Bars { Bars() }
-    func updateNSView(_ v: Bars, context: Context) { v.moving = moving; v.paint(NSColor(color)) }
+    func updateNSView(_ v: Bars, context: Context) { v.moving = moving; v.paint(color.solid(context.environment)) }
 
     final class Bars: NSView {
         var moving = false { didSet { if moving != oldValue { refresh() } } }
@@ -197,7 +206,7 @@ private struct SongTicks: TimelineSchedule {
 }
 
 /// Recreated for every track, so a half-finished drag never carries over.
-private struct SeekRow: View {
+struct SeekRow: View {
     @ObservedObject var model: AppModel
     let now: NowPlaying?
     let ticking: Bool
@@ -229,9 +238,10 @@ private struct SeekRow: View {
     }
 }
 
-private struct VolumeControl: View {
+struct VolumeControl: View {
     let model: AppModel                      // only called, never read
     @ObservedObject var volume: VolumeState
+    var width: CGFloat? = 104                // nil fills the space
     @State private var sent = -1.0
     @State private var audible = 0.5         // what unmuting returns to
 
@@ -251,7 +261,7 @@ private struct VolumeControl: View {
                       sent = -1; if new >= 0.005 { audible = new }
                       model.setVolume(new)
                   })
-                .frame(width: 104)
+                .frame(width: width)
         }
         .onAppear { if v >= 0.005 { audible = v } }
     }
@@ -275,10 +285,10 @@ struct QueuePanel: View {
                         playing(t)
                         Text("Up next").font(.section).accessibilityAddTraits(.isHeader).padding(.top, 24).padding(.bottom, 8)
                         if model.queue.isEmpty {
-                            Text("Nothing is lined up yet. Play an album or playlist to fill this list.")
+                            Text(t.isRadio ? "This is live radio, so nothing is lined up." : "Nothing is lined up yet. Play an album or playlist to fill this list.")
                                 .font(.note).foregroundStyle(Ink.dim).fixedSize(horizontal: false, vertical: true)
                         }
-                        ForEach(Array(model.queue.enumerated()), id: \.offset) { row($0.element) }
+                        ForEach(Array(model.queue.enumerated()), id: \.offset) { QueueRow(model: model, track: $0.element) }
                     }
                     .padding(.horizontal, 16).padding(.bottom, 16)
                 }
@@ -295,25 +305,32 @@ struct QueuePanel: View {
     }
 
     @ViewBuilder private func playing(_ t: Track) -> some View {
-        Artwork(url: t.artworkURL, seed: t.title, side: 236, radius: Radius.card)
+        Group { if t.isRadio, model.radioSong == nil, let s = model.radio.station { StationArt(station: s, side: 236, radius: Radius.card) } else { Artwork(url: t.artworkURL, seed: t.title, side: 236, radius: Radius.card) } }.contextMenu { SongMenu(model: model, track: t) }
         VStack(alignment: .leading, spacing: 3) {
-            Text(t.title).font(.section).lineLimit(2).help(t.title)
-            Text(t.artist).font(.item).foregroundStyle(Ink.dim).lineLimit(1).help(t.artist)
+            ScrollingText(text: t.title, font: .systemFont(ofSize: 18, weight: .bold), color: Ink.text).help(t.title)
+            ArtistLine(model: model, track: t, size: 13.5, color: Ink.dim, weight: .medium)
         }
-        .accessibilityElement(children: .combine).padding(.top, 12)
+        .contentShape(Rectangle()).contextMenu { SongMenu(model: model, track: t) }
+        .accessibilityElement(children: .ignore).accessibilityLabel("\(t.title), \(t.artist)").artistAction(model, t).padding(.top, 12)
         if let c = model.playingCollection { SourceLink(title: c.title) { model.open(.collection(c)) }.padding(.top, 10) }
     }
+}
 
-    private func row(_ t: Track) -> some View {
+private struct QueueRow: View {
+    let model: AppModel, track: Track
+    @State private var hover = false
+    var body: some View {
         HStack(spacing: 10) {
-            Artwork(url: t.artworkURL, seed: t.title, side: 40, radius: Radius.small)
+            Artwork(url: track.artworkURL, seed: track.title, side: 40, radius: Radius.small)
             VStack(alignment: .leading, spacing: 2) {
-                Text(t.title).font(.item).lineLimit(1)
-                Text(t.artist).font(.note).foregroundStyle(Ink.dim).lineLimit(1)
+                LongText(text: track.title, size: 13.5, color: Ink.text, moves: hover, weight: .medium)
+                ArtistLine(model: model, track: track, size: 12, color: Ink.dim, moves: hover)
             }
             Spacer(minLength: 0)
         }
-        .frame(height: 52).help("\(t.title), \(t.artist)").accessibilityElement(children: .combine)
+        .frame(height: 52).contentShape(Rectangle()).onHover { hover = $0 }
+        .contextMenu { SongMenu(model: model, track: track) }
+        .help("\(track.title), \(track.artist)").accessibilityElement(children: .ignore).accessibilityLabel("\(track.title), \(track.artist)").artistAction(model, track)
     }
 }
 

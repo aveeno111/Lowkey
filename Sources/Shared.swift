@@ -4,8 +4,11 @@ struct Track: Identifiable, Hashable, Codable {
     let uri: String, title: String, artist: String, album: String
     let durationMs: Int
     let artworkURL: URL?
+    /// Where the song belongs on Spotify. Missing for local files, and for songs saved by older versions.
+    var albumID: String? = nil, artists: [ArtistRef]? = nil
     var id: String { uri }
 }
+struct ArtistRef: Hashable, Codable { let id: String, name: String }
 
 /// A playlist, an album, or a mix made by Lowkey.
 struct Collection: Identifiable, Hashable, Codable {
@@ -30,7 +33,7 @@ struct NowPlaying: Equatable {
     }
 }
 
-enum Screen: Hashable { case home, search, liked, playlists, albums, local, collection(Collection), settings }
+enum Screen: Hashable { case home, search, liked, playlists, albums, charts, radio, local, collection(Collection), artist(Artist), similar(Track), settings }
 
 /// Kept apart from AppModel so dragging the slider redraws only the slider.
 @MainActor final class VolumeState: ObservableObject { @Published var value = Prefs.volume }
@@ -38,6 +41,11 @@ enum Screen: Hashable { case home, search, liked, playlists, albums, local, coll
 struct AppError: LocalizedError { let message: String; var errorDescription: String? { message } }
 
 enum Prefs {
+    /// Dark unless chosen otherwise.
+    static var light: Bool {
+        get { UserDefaults.standard.bool(forKey: "lightMode") }
+        set { UserDefaults.standard.set(newValue, forKey: "lightMode") }
+    }
     static var spotifyClientID: String {
         get { UserDefaults.standard.string(forKey: "spotifyClientID") ?? "" }
         set { UserDefaults.standard.set(newValue.trimmingCharacters(in: .whitespacesAndNewlines), forKey: "spotifyClientID") }
@@ -55,6 +63,15 @@ enum Prefs {
     static var pins: [String] {
         get { UserDefaults.standard.stringArray(forKey: "pins") ?? [] }
         set { UserDefaults.standard.set(newValue, forKey: "pins") }
+    }
+    /// Playlist folders in the sidebar. Kept only on this Mac.
+    static var folders: [PlaylistFolder] {
+        get { UserDefaults.standard.data(forKey: "folders").flatMap { try? JSONDecoder().decode([PlaylistFolder].self, from: $0) } ?? [] }
+        set { UserDefaults.standard.set(try? JSONEncoder().encode(newValue), forKey: "folders") }
+    }
+    static var sidebarFolded: Bool {
+        get { UserDefaults.standard.bool(forKey: "sidebarFolded") }
+        set { UserDefaults.standard.set(newValue, forKey: "sidebarFolded") }
     }
     static var volume: Double {
         get { UserDefaults.standard.object(forKey: "volume") as? Double ?? 0.6 }

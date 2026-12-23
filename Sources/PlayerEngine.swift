@@ -82,6 +82,7 @@ import WebKit
             const c=s.track_window.current_track, a=(c.album&&c.album.images)||[];
             send('state',{uri:(c.linked_from&&c.linked_from.uri)||c.uri,title:c.name,
               artist:(c.artists||[]).map(x=>x.name).join(', '),album:(c.album&&c.album.name)||'',
+              albumURI:(c.album&&c.album.uri)||'',artists:(c.artists||[]).map(x=>({uri:x.uri||'',name:x.name||''})),
               art:a.length?a[0].url:'',dur:s.duration,pos:s.position,paused:s.paused,
               shuffle:!!s.shuffle,repeat:s.repeat_mode||0});
           });
@@ -125,9 +126,19 @@ import WebKit
         keepAwake(!paused)
         onState?(NowPlaying(
             track: Track(uri: uri, title: str("title"), artist: str("artist"), album: str("album"),
-                         durationMs: int("dur"), artworkURL: URL(string: str("art"))),
+                         durationMs: int("dur"), artworkURL: URL(string: str("art")),
+                         albumID: Self.id(str("albumURI")), artists: Self.artists(d["artists"])),
             paused: paused, positionMs: int("pos"), stamp: Date(),
             shuffle: d["shuffle"] as? Bool ?? false, repeatMode: int("repeat")))
+    }
+
+    /// "spotify:album:abc" to "abc"
+    static func id(_ uri: String) -> String? { uri.hasPrefix("spotify:") ? uri.split(separator: ":").last.map(String.init) : nil }
+    /// nil if any is missing, so the full list is looked up instead.
+    static func artists(_ raw: Any?) -> [ArtistRef]? {
+        guard let list = raw as? [[String: Any]], !list.isEmpty else { return nil }
+        let refs = list.compactMap { a in id(a["uri"] as? String ?? "").flatMap { i in (a["name"] as? String).map { ArtistRef(id: i, name: $0) } } }
+        return refs.count == list.count ? refs : nil
     }
 
     /// Stops macOS from napping the app mid-song; does not keep the Mac itself awake.

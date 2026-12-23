@@ -5,14 +5,31 @@ import SwiftUI
 
 /// Lowkey's own look: cool charcoal cards, off-white text, one tangerine accent.
 enum Ink {
-    static let base = Color(red: 0.055, green: 0.059, blue: 0.071)     // window
-    static let card = Color(red: 0.094, green: 0.102, blue: 0.122)     // sidebar, player, panels
-    static let raised = Color(red: 0.145, green: 0.157, blue: 0.188)   // hover, fields, secondary buttons
-    static let line = Color.white.opacity(0.09)
-    static let text = Color(red: 0.957, green: 0.961, blue: 0.973)
-    static let dim = Color(red: 0.655, green: 0.678, blue: 0.729)
-    static let accent = Color(red: 1.0, green: 0.541, blue: 0.298)
-    static let onAccent = Color(red: 0.13, green: 0.06, blue: 0.02)
+    static let base = both(Color(red: 0.055, green: 0.059, blue: 0.071), Color(red: 0.945, green: 0.949, blue: 0.961))     // window
+    static let card = both(Color(red: 0.094, green: 0.102, blue: 0.122), .white)                                           // sidebar, player, panels
+    static let raised = both(Color(red: 0.145, green: 0.157, blue: 0.188), Color(red: 0.890, green: 0.898, blue: 0.918))   // hover, fields, secondary buttons
+    static let line = both(.white.opacity(0.09), .black.opacity(0.10))
+    static let track = both(.white.opacity(0.16), .black.opacity(0.14))                                                    // the empty part of a slider
+    static let chip = both(.black.opacity(0.25), .white.opacity(0.65))                                                     // buttons that sit on artwork colours
+    static let text = both(Color(red: 0.957, green: 0.961, blue: 0.973), Color(red: 0.086, green: 0.094, blue: 0.114))
+    static let dim = both(Color(red: 0.655, green: 0.678, blue: 0.729), Color(red: 0.345, green: 0.365, blue: 0.412))
+    static let accent = both(brand, Color(red: 0.690, green: 0.260, blue: 0.030))
+    static let onAccent = both(onBrand, .white)
+    /// The logo's own colours, the same in both.
+    static let brand = Color(red: 1.0, green: 0.541, blue: 0.298), onBrand = Color(red: 0.13, green: 0.06, blue: 0.02)
+
+    /// One colour for dark mode and one for light.
+    static func both(_ dark: Color, _ light: Color) -> Color {
+        let d = NSColor(dark), l = NSColor(light)
+        return Color(nsColor: NSColor(name: nil) { $0.bestMatch(from: [.aqua, .darkAqua]) == .aqua ? l : d })
+    }
+}
+extension Color {
+    /// The plain colour this is right now, for layers and drawing outside SwiftUI.
+    func solid(_ e: EnvironmentValues) -> NSColor {
+        let r = resolve(in: e)
+        return NSColor(srgbRed: CGFloat(r.red), green: CGFloat(r.green), blue: CGFloat(r.blue), alpha: CGFloat(r.opacity))
+    }
 }
 private struct AccentKey: EnvironmentKey { static let defaultValue = Ink.accent }
 extension EnvironmentValues {
@@ -72,7 +89,7 @@ struct SaveButton: View {
     var size: CGFloat = 13, box: CGFloat = 28
     var body: some View {
         let saved = model.savedURIs.contains(track.uri)
-        if track.isLocal { Color.clear.frame(width: box, height: box) } else {
+        if track.isLocal || track.isUnmatched || track.isRadio { Color.clear.frame(width: box, height: box) } else {
             IconButton(symbol: saved ? "heart.fill" : "heart", label: saved ? "Remove \(track.title) from Liked Songs" : "Save \(track.title) to Liked Songs", size: size, box: box, on: saved) { model.toggleSaved(track) }
         }
     }
@@ -84,6 +101,7 @@ enum ArtStore {
     private static let session: URLSession = {
         let c = URLSessionConfiguration.ephemeral
         c.urlCache = nil; c.httpCookieStorage = nil; c.httpMaximumConnectionsPerHost = 4
+        c.timeoutIntervalForRequest = 15; c.timeoutIntervalForResource = 30        // station logos live on all sorts of servers
         return URLSession(configuration: c)
     }()
     /// Artwork from the web, or the picture embedded in a local song.
@@ -109,13 +127,17 @@ enum ArtStore {
     }
     /// A deep, muted version of the artwork's average colour, for page headers. White text stays readable on it.
     static func tint(_ url: URL?, seed: String) async -> Color {
-        guard let url, let image = await load(url, 96) else { return Cover.hue(seed, 0.55, 0.36) }
+        guard let url, let image = await load(url, 96) else { return header(Cover.angle(seed), 0.55, 0.36) }
         var p: [UInt8] = [0, 0, 0, 0]
         guard let c = CGContext(data: &p, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4, space: CGColorSpaceCreateDeviceRGB(),
                                 bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return Ink.raised }
         c.interpolationQuality = .medium; c.draw(image, in: CGRect(x: 0, y: 0, width: 1, height: 1))
         let n = NSColor(red: CGFloat(p[0]) / 255, green: CGFloat(p[1]) / 255, blue: CGFloat(p[2]) / 255, alpha: 1)
-        return Color(hue: n.hueComponent, saturation: min(0.65, n.saturationComponent * 1.2), brightness: min(0.40, max(0.22, n.brightnessComponent * 0.7)))
+        return header(n.hueComponent, min(0.65, n.saturationComponent * 1.2), min(0.40, max(0.22, n.brightnessComponent * 0.7)))
+    }
+    /// Deep in dark mode, pale in light, so the page's own text reads on either.
+    static func header(_ hue: Double, _ sat: Double, _ bright: Double) -> Color {
+        Ink.both(Color(hue: hue, saturation: sat, brightness: bright), Color(hue: hue, saturation: sat * 0.42, brightness: 0.95))
     }
 }
 
@@ -124,7 +146,7 @@ struct Palette {
     var accent = Ink.accent, wash: [Color] = []
 
     static func from(_ url: URL?, seed: String) async -> Palette {
-        guard let url, let image = await ArtStore.load(url, 256) else { return Palette(accent: lively(hue: Double(Cover.number(seed) % 360) / 360, saturation: 0.55)) }
+        guard let url, let image = await ArtStore.load(url, 256) else { return Palette(accent: strong(hue: Cover.angle(seed), saturation: 0.55)) }
         return make(image)
     }
     static func make(_ image: CGImage) -> Palette {
@@ -150,7 +172,14 @@ struct Palette {
         }
         guard let k = votes.indices.max(by: { votes[$0] < votes[$1] }), votes[k] > 4 else { return Ink.accent }      // a grey cover keeps the tangerine
         let h = atan2(hy[k], hx[k]) / (2 * .pi)
-        return lively(hue: h < 0 ? h + 1 : h, saturation: sat[k] / votes[k])
+        return strong(hue: h < 0 ? h + 1 : h, saturation: sat[k] / votes[k])
+    }
+    static func strong(hue: Double, saturation: Double) -> Color { Ink.both(lively(hue: hue, saturation: saturation), deep(hue: hue, saturation: saturation)) }
+    /// For light mode: dark enough to read on white and to carry white symbols, whatever the hue.
+    static func deep(hue: Double, saturation: Double) -> Color {
+        let s = min(0.9, max(0.6, saturation)); var b = 0.9
+        while b > 0.2, luminance(hue, s, b) > 0.13 { b -= 0.02 }
+        return Color(hue: hue, saturation: s, brightness: b)
     }
     /// Pale enough to read on charcoal and to carry dark symbols, whatever the hue.
     static func lively(hue: Double, saturation: Double) -> Color {
@@ -158,12 +187,12 @@ struct Palette {
         while s > 0.1, luminance(hue, s) < 0.38 { s -= 0.04 }
         return Color(hue: hue, saturation: s, brightness: 1)
     }
-    static func luminance(_ h: Double, _ s: Double) -> Double {
-        let n = NSColor(colorSpace: .sRGB, hue: h, saturation: s, brightness: 1, alpha: 1)
+    static func luminance(_ h: Double, _ s: Double, _ b: Double = 1) -> Double {
+        let n = NSColor(colorSpace: .sRGB, hue: h, saturation: s, brightness: b, alpha: 1)
         func l(_ v: CGFloat) -> Double { let v = Double(v); return v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4) }
         return 0.2126 * l(n.redComponent) + 0.7152 * l(n.greenComponent) + 0.0722 * l(n.blueComponent)
     }
-    /// Average colours from the cover's right edge to its left, so the bar carries on from where the picture ends. Dark enough for white text.
+    /// Average colours from the cover's right edge to its left, so the bar carries on from where the picture ends. Dark enough for white text, or pale enough for dark text in light mode.
     private static func wash(of image: CGImage) -> [Color] {
         let n = 5
         guard let c = context(n) else { return [] }
@@ -172,7 +201,8 @@ struct Palette {
         return (0..<n).reversed().map { x in
             func mean(_ k: Int) -> CGFloat { CGFloat((0..<n).reduce(0) { $0 + Int(p[($1 * n + x) * 4 + k]) }) / CGFloat(n * 255) }
             let m = NSColor(red: mean(0), green: mean(1), blue: mean(2), alpha: 1)
-            return Color(hue: m.hueComponent, saturation: min(0.75, m.saturationComponent * 1.25), brightness: min(0.46, m.brightnessComponent * 0.8))
+            let s = min(0.75, m.saturationComponent * 1.25)
+            return Ink.both(Color(hue: m.hueComponent, saturation: s, brightness: min(0.46, m.brightnessComponent * 0.8)), Color(hue: m.hueComponent, saturation: s * 0.5, brightness: 0.94))
         }
     }
 }
@@ -181,6 +211,7 @@ struct Palette {
 struct Cover: View {
     let seed: String
     nonisolated static func number(_ s: String) -> Int { s.unicodeScalars.reduce(7) { ($0 &* 31 &+ Int($1.value)) & 0xFFFFFF } }
+    nonisolated static func angle(_ s: String) -> Double { Double(number(s) % 360) / 360 }
     nonisolated static func hue(_ s: String, _ sat: Double, _ bright: Double) -> Color { Color(hue: Double(number(s) % 360) / 360, saturation: sat, brightness: bright) }
     var body: some View {
         Canvas { g, size in
@@ -225,14 +256,14 @@ struct Slide: NSViewRepresentable {
     var changed: (Double) -> Void = { _ in } // while dragging
     let ended: (Double) -> Void              // on release, arrow key or accessibility action
     func makeNSView(context: Context) -> SlideView { SlideView(self) }
-    func updateNSView(_ v: SlideView, context: Context) { v.apply(self, enabled: context.environment.isEnabled, accent: NSColor(context.environment.accent)) }
+    func updateNSView(_ v: SlideView, context: Context) { let e = context.environment; v.apply(self, enabled: e.isEnabled, colors: [e.accent, Ink.track, Ink.dim, Ink.text].map { $0.solid(e) }) }
     func sizeThatFits(_ p: ProposedViewSize, nsView: SlideView, context: Context) -> CGSize? { CGSize(width: p.width ?? 100, height: 20) }
 }
 
 final class SlideView: NSView {
     private var spec: Slide
     private(set) var shown: Double
-    private var dragging = false, hover = false, enabled = true, accent = NSColor(Ink.accent)
+    private var dragging = false, hover = false, enabled = true, colors = [NSColor](repeating: .gray, count: 4)       // filled, empty, switched off, knob
     init(_ s: Slide) {
         spec = s; shown = s.value
         super.init(frame: .zero)
@@ -240,15 +271,15 @@ final class SlideView: NSView {
         addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self))
     }
     required init?(coder: NSCoder) { nil }
-    func apply(_ s: Slide, enabled e: Bool, accent a: NSColor) { spec = s; accent = a; enabled = e; if !dragging { shown = s.value }; needsDisplay = true }
+    func apply(_ s: Slide, enabled e: Bool, colors c: [NSColor]) { spec = s; colors = c; enabled = e; if !dragging { shown = s.value }; needsDisplay = true }
 
     override func draw(_ dirty: NSRect) {
         let r: CGFloat = 6, w = max(1, bounds.width - 2 * r), x = r + w * min(1, max(0, shown)), y = bounds.midY
         func bar(_ to: CGFloat, _ c: NSColor) { c.setFill(); NSBezierPath(roundedRect: NSRect(x: r, y: y - spec.thickness / 2, width: max(0, to - r), height: spec.thickness), xRadius: spec.thickness / 2, yRadius: spec.thickness / 2).fill() }
-        bar(r + w, NSColor.white.withAlphaComponent(0.18))
+        bar(r + w, colors[1])
         let active = enabled && (hover || dragging)
-        bar(x, enabled ? accent : NSColor(Ink.dim))
-        if enabled { NSColor(Ink.text).setFill(); let k: CGFloat = active ? r : spec.thickness / 2 + 2; NSBezierPath(ovalIn: NSRect(x: x - k, y: y - k, width: 2 * k, height: 2 * k)).fill() }
+        bar(x, enabled ? colors[0] : colors[2])
+        if enabled { colors[3].setFill(); let k: CGFloat = active ? r : spec.thickness / 2 + 2; NSBezierPath(ovalIn: NSRect(x: x - k, y: y - k, width: 2 * k, height: 2 * k)).fill() }
     }
     private func move(_ e: NSEvent) { shown = min(1, max(0, (convert(e.locationInWindow, from: nil).x - 6) / max(1, bounds.width - 12))); needsDisplay = true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }

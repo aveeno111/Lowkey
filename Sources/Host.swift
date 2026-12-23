@@ -1,32 +1,39 @@
 import AVFoundation
 import SwiftUI
 
-/// Lowkey's host: plays short sets from the listener's own mixes and says what is coming, using a voice on this Mac.
+/// Runs the DJ: says what is coming, using a voice, then plays the set. `Programme` decides what goes in it.
 @MainActor final class Host: ObservableObject {
     @Published private(set) var active = false
     @Published private(set) var speaking = false
     @Published private(set) var setTitle = ""
 
-    var mixes: () -> [Mix] = { [] }
+    var ready: () async -> Void = {}                 // waits until there is something to play
+    var plan: (Bool) -> DJSet? = { _ in nil }        // the next set; true for the first one
+    var started: (DJSet) -> Void = { _ in }
+    var failed: () -> Void = {}
     var begin: ([Track]) -> Void = { _ in }          // starts these songs, in order
     var pause: () -> Void = {}
     var say: (String) async -> Void = { _ in }
     var prepare: (String, Bool) async -> Void = { _, _ in }      // gets a line ready; true when someone is waiting for it
-    static let setSize = 5
 
-    private var songs: [Track] = [], heard = Set<String>(), lastMix = ""
+    private var songs: [Track] = []
     private var ending: Task<Void, Never>?, talk: Task<Void, Never>?
     private var expectedEnd: Date?, sawSet = false
-    private var upcoming: (mix: Mix, set: [Track], line: String)?
+    private var upcoming: DJSet?
     private var warm: Task<Void, Never>?
 
     var onLastSong: Bool { active && current == songs.last?.uri }
     private var current: String?
+    /// The rest of this set, for skipping ahead.
+    var remaining: [Track] { songs.firstIndex { $0.uri == current }.map { Array(songs[($0 + 1)...]) } ?? Array(songs.dropFirst()) }
+    private var reached = 0                          // how far into the song the last update was
+    /// Songs added to the queue by hand while the host is on.
+    var guests = Set<String>()
 
-    @discardableResult func start() -> Bool {
-        heard = []; lastMix = ""; songs = []; upcoming = nil
-        guard !mixes().isEmpty else { return false }
-        active = true; nextSet(opening: true); return true
+    func start() {
+        guard !active else { return }
+        guests = []; songs = []; upcoming = nil
+        active = true; nextSet(opening: true)
     }
     func stop() {
         active = false; speaking = false; ending?.cancel(); talk?.cancel(); warm?.cancel(); upcoming = nil; setTitle = ""; songs = []; current = nil; expectedEnd = nil
@@ -34,48 +41,44 @@ import SwiftUI
     /// Drops the current set and picks a different one.
     func nextSet(opening: Bool = false) {
         guard active, !speaking || opening else { return }
-        ending?.cancel(); expectedEnd = nil
-        guard let (mix, set, line) = upcoming ?? choose(opening: opening) else { stop(); return }
-        upcoming = nil; speaking = true
+        ending?.cancel(); expectedEnd = nil; speaking = true
         talk = Task {
-            await prepare(line, true)          // whatever is playing carries on until the line is ready
+            if opening { await ready() }
+            guard !Task.isCancelled, active else { return }
+            guard let set = upcoming ?? plan(opening) else { stop(); if opening { failed() }; return }
+            upcoming = nil
+            await prepare(set.line, true)          // whatever is playing carries on until the line is ready
             guard !Task.isCancelled, active else { return }
             pause()
-            await say(line)
+            await say(set.line)
             guard !Task.isCancelled, active else { return }
-            songs = set; sawSet = false; current = nil; setTitle = mix.cover.title
-            speaking = false; begin(set)
+            songs = set.songs; sawSet = false; current = nil; reached = 0; setTitle = set.title
+            speaking = false; started(set); begin(set.songs)
             // Get the next introduction ready quietly while this set plays.
-            upcoming = choose(opening: false)
+            upcoming = plan(false)
             if let next = upcoming?.line { warm = Task { await prepare(next, false) } }
         }
-    }
-    private func choose(opening: Bool) -> (mix: Mix, set: [Track], line: String)? {
-        guard let (mix, set) = pick() else { return nil }
-        lastMix = mix.cover.uri; heard.formUnion(set.map(\.uri))
-        return (mix, set, Self.line(mix: mix, first: set[0], count: set.count, opening: opening))
-    }
-    private func pick() -> (Mix, [Track])? {
-        let all = mixes()
-        for round in 0..<2 {
-            let options = all.filter { m in m.tracks.contains { !heard.contains($0.uri) } }
-            if let m = options.filter({ $0.cover.uri != lastMix }).randomElement() ?? options.first {
-                return (m, Array(m.tracks.filter { !heard.contains($0.uri) }.shuffled().prefix(Self.setSize)))
-            }
-            if round == 0 { heard = [] }       // been through everything: start over
-        }
-        return nil
     }
 
     /// Called with every player update. Moves on when the last song of the set is about to end.
     func observe(_ now: NowPlaying?) {
         guard active, !speaking, let now else { return }
-        guard songs.contains(where: { $0.uri == now.track.uri || ($0.title == now.track.title && $0.artist == now.track.artist) }) else {
+        guard songs.contains(where: { $0.uri == now.track.uri || (Crate.plain($0.title) == Crate.plain(now.track.title) && Programme.lead($0) == Programme.lead(now.track)) }) else {
+            if guests.contains(now.track.uri) { return }       // a song the listener queued; the set carries on after it
             // Before the set starts this is just the old song. Afterwards, either the set ran out or something else was chosen elsewhere.
             if sawSet { if current == songs.last?.uri { nextSet() } else { stop() } }
             return
         }
         sawSet = true
+        // Skipped past the end, with the media keys for example: Spotify goes back to the first song, or to the start of the last, and waits there.
+        let atFirst = now.track.uri == songs.first?.uri, pastEnd = now.paused && now.positionMs < 1000
+            && (atFirst && current != nil && current != songs.first?.uri || current == songs.last?.uri && now.track.uri == current && reached > 3000 && expectedEnd == nil)
+        if pastEnd {
+            ending?.cancel()
+            ending = Task { try? await Task.sleep(nanoseconds: 1_000_000_000); if !Task.isCancelled { nextSet() } }
+            return
+        }
+        reached = now.positionMs
         let isLast = songs.last.map { $0.uri == now.track.uri || $0.title == now.track.title } ?? false
         current = isLast ? songs.last?.uri : now.track.uri
         ending?.cancel()
@@ -92,20 +95,7 @@ import SwiftUI
         }
     }
 
-    static func line(mix: Mix, first: Track, count: Int, opening: Bool) -> String {
-        // "Song - 2011 Remaster" and "Song (feat. X)" sound odd read aloud.
-        let song = first.title.components(separatedBy: " - ")[0].components(separatedBy: " (")[0], artist = first.artist.components(separatedBy: ", ")[0]
-        let n = ["", "one song", "two songs", "three songs", "four songs", "five songs"][min(5, count)]
-        let from: String
-        switch mix.cover.id {
-        case "lately": from = "Here's \(n) you've had on a lot lately."
-        case "years": from = "Going back a bit, with \(n) you've played for years."
-        case "dusted": from = "Let's dust off \(n) you liked and maybe forgot about."
-        default: from = "Next, \(n) from your \(mix.cover.title)."
-        }
-        let start = ["First up, \(song) by \(artist).", "Starting with \(artist), and \(song).", "This is \(song), by \(artist)."].randomElement()!
-        return (opening ? "Okay, I'll take it from here. " : ["", "Time to switch it up. ", "New set. "].randomElement()!) + from + " " + start
-    }
+
 }
 
 /// A natural voice that runs on this Mac: a bundled model and a small program that opens, writes one line of speech and closes.
@@ -380,6 +370,7 @@ struct PlaySnapshot { let uri: String, title: String, paused: Bool, positionMs: 
     var resume: () -> Void, toggle: () -> Void, resend: () -> Void
     var wanted: () -> Bool                      // false once the listener or the host has moved on
     var note: (String) -> Void = { _ in }
+    var patience = 5.0                          // seconds before asking again for a song that hasn't come
     static let step = 0.4, steady = 3.0, limit = 20.0
 
     func run(set: [Track], old: String?) async {
@@ -393,7 +384,7 @@ struct PlaySnapshot { let uri: String, title: String, paused: Bool, positionMs: 
             // Songs can be swapped for another release of the same one, so anything other than the old song counts too.
             guard let s, set.contains(where: { $0.uri == s.uri || $0.title == s.title }) || s.uri != old else {
                 moving = 0
-                if t >= 5, !resent { resent = true; note("song not there after 5s, asking again"); resend() }
+                if t >= patience, !resent { resent = true; note("song not there after \(patience)s, asking again"); resend() }
                 continue
             }
             if !s.paused, let last, last.uri == s.uri, s.positionMs > last.positionMs {
@@ -422,40 +413,6 @@ enum StartLog {
     }
 }
 
-// MARK: views
-struct HostCard: View {
-    @ObservedObject var model: AppModel
-    @ObservedObject var host: Host
-    var body: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 14) { mark; words.frame(minWidth: 190, alignment: .leading); Spacer(minLength: 0); buttons }
-            VStack(alignment: .leading, spacing: 14) { HStack(spacing: 14) { mark; words }; buttons }.frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .padding(16).background(Ink.card, in: RoundedRectangle(cornerRadius: Radius.card))
-    }
-    private var mark: some View {
-        SoundBars(moving: false, color: Ink.onAccent).frame(width: 24, height: 22).frame(width: 52, height: 52).background(Ink.accent, in: Circle()).accessibilityHidden(true)
-    }
-    private var words: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(host.active ? (host.speaking ? "Your host is up next" : "Your host is on") : "Let your host pick").font(.section)
-            Text(host.active ? (host.setTitle.isEmpty ? "Picking your first set" : "Now playing a set from \(host.setTitle)") : "Short sets from your own listening, introduced out loud").font(.note).foregroundStyle(Ink.dim)
-        }
-        .lineLimit(2).frame(idealWidth: 190, alignment: .leading)
-    }
-    private var buttons: some View {
-        HStack(spacing: 14) {
-            if host.active {
-                Button("Change set") { model.changeSet() }.buttonStyle(PillButton(primary: true)).disabled(host.speaking)
-                Button("Stop host") { model.stopHost() }.buttonStyle(PillButton())
-            } else {
-                Button("Start") { model.startHost() }.buttonStyle(PillButton(primary: true)).disabled(model.picks?.mixes.isEmpty ?? true)
-            }
-        }
-        .fixedSize()
-    }
-}
-
 struct HostVoiceRow: View {
     @ObservedObject var model: AppModel
     @ObservedObject var eleven: ElevenLabs
@@ -473,7 +430,7 @@ struct HostVoiceRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 10) {
-                Picker("Host voice", selection: Binding(get: { voice }, set: { voice = $0; UserDefaults.standard.set($0, forKey: "hostVoice3") })) {
+                Picker("DJ voice", selection: Binding(get: { voice }, set: { voice = $0; UserDefaults.standard.set($0, forKey: "hostVoice3") })) {
                     Section("ElevenLabs") { ForEach(onlineVoices) { Text($0.name).tag(Speaker.cloud + $0.id) } }
                     if NaturalVoice.folder != nil { Section("Made on this Mac") { ForEach(NaturalVoice.all, id: \.id) { Text($0.name).tag($0.id) } } }
                     Section("Mac voices") { ForEach(voices, id: \.identifier) { Text($0.name + ($0.quality == .default ? "" : $0.quality == .premium ? " (premium)" : " (enhanced)")).tag($0.identifier) } }
@@ -494,8 +451,8 @@ struct HostVoiceRow: View {
             }
             if online, let p = eleven.problem { Text(p).font(.note).foregroundStyle(Ink.accent).fixedSize(horizontal: false, vertical: true) }
             Text(!online ? "This voice is made on your Mac, so nothing is sent anywhere."
-                 : eleven.hasKey ? "Your host's lines, including song, artist and playlist names, are sent to ElevenLabs and use your credits there." + (eleven.fromFile ? " The key comes from your .env file." : "")
-                 : "Until you add a key, your host uses a simpler voice made on your Mac. Your key is kept in your Keychain.")
+                 : eleven.hasKey ? "Your DJ's lines, including song, artist and playlist names, are sent to ElevenLabs and use your credits there." + (eleven.fromFile ? " The key comes from your .env file." : "")
+                 : "Until you add a key, your DJ uses a simpler voice made on your Mac. Your key is kept in your Keychain.")
                 .font(.note).foregroundStyle(Ink.dim).fixedSize(horizontal: false, vertical: true)
         }
         .onAppear { voices = Speaker.voices }

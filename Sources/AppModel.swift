@@ -1,9 +1,23 @@
+import AppKit
 import Foundation
 
 @MainActor final class AppModel: ObservableObject {
     @Published var signedIn = false
     @Published var busy = false
     @Published var error: String?
+    @Published private(set) var notice: String?            // a short confirmation that goes away by itself
+    @Published var sidebarFolded = Prefs.sidebarFolded { didSet { if !demo { Prefs.sidebarFolded = sidebarFolded } } }
+    @Published var folders = Prefs.folders { didSet { if !demo { Prefs.folders = folders } } }
+    /// The folder being made or changed.
+    @Published var editingFolder: PlaylistFolder?
+    let charts: ChartStore, similar = ChartStore(keep: false)
+    /// Light instead of dark. The whole app follows, sheets and menus included.
+    @Published var light = Prefs.light { didSet { if light != oldValue { Prefs.light = light; dress() } } }
+    func dress() { NSApp.appearance = NSAppearance(named: light ? .aqua : .darkAqua) }
+    var similarSongs = SimilarSongs()
+    private var chartStart: Task<Void, Never>?
+    /// The song waiting for a new playlist's name.
+    @Published var naming: Track?
     @Published var userName = ""
     @Published private(set) var userPicture: URL?
     @Published private(set) var screen: Screen = .home
@@ -16,6 +30,8 @@ import Foundation
     @Published var queue: [Track] = []            // what plays next; refreshed while the queue panel is open
     @Published var queueOpen = false { didSet { if queueOpen { refreshQueue() } } }
     @Published private(set) var playingCollection: Collection?
+    @Published var lyricsOpen = false { didSet { if lyricsOpen { loadLyrics() } } }
+    let lyrics = LyricsStore()
     @Published var playlists: [Collection] = []
     @Published var albums: [Collection] = []
     enum LibraryState { case loading, loaded, failed }
@@ -23,7 +39,7 @@ import Foundation
     @Published var tracks: [Track] = []          // tracks of the current liked/collection screen
     @Published var results = SearchResults()
     @Published var savedURIs: Set<String> = []
-    @Published var now: NowPlaying?
+    @Published var now: NowPlaying? { didSet { if lyricsOpen, now?.track.uri != oldValue?.track.uri { loadLyrics() } } }
     @Published var playerReady = false
     let volume = VolumeState()
     @Published var discordStatus = "Off"
@@ -34,12 +50,21 @@ import Foundation
     let discord = DiscordPresence()
     let local: LocalLibrary
     let localPlayer: LocalPlayer, audio: AudioPrefs
+    let stations: StationStore, radio: RadioPlayer
+    /// The song on the radio, when Spotify has it too.
+    @Published private(set) var radioSong: Track?
+    var streamCounts = StreamCounts()
+    private var matching: Task<Void, Never>?
     private let fader = Fader()
     let host = Host()
+    private let crate: Crate, programme: Programme
+    private var filling: Task<Void, Never>?
     private let speaker = Speaker()
     let eleven: ElevenLabs
     /// Local songs play even while Spotify's player is starting or offline.
-    var canControl: Bool { playerReady || localPlayer.active }
+    var canControl: Bool { playerReady || localPlayer.active || radio.active }
+    private var userID = "", owners: [String: (owner: String, shared: Bool)] = [:]
+    private var noticeEnds: Task<Void, Never>?
     private var checked = Set<String>()           // songs whose heart is known
     private var engine: PlayerEngine?
     private var history: [Screen] = []
@@ -54,7 +79,10 @@ import Foundation
         auth = demo ? SpotifyAuth(session: SpotifyAuth.makeSession(), store: MemoryTokenStore()) : SpotifyAuth()
         local = LocalLibrary(keep: !demo)
         audio = AudioPrefs(keep: !demo)
+        charts = ChartStore(keep: !demo)
+        crate = Crate(keep: !demo); programme = Programme(crate: crate)
         localPlayer = LocalPlayer(volume: Prefs.volume, audio: audio)
+        stations = StationStore(keep: !demo); radio = RadioPlayer(volume: Prefs.volume)
         fader.seconds = { [weak self] in self?.audio.fade ?? 0 }
         fader.apply = { [weak self] g in guard let self else { return }; engine?.setVolume(volume.value * g); localPlayer.setGain(g) }
         audio.changed = { [weak self] in guard let self else { return }; localPlayer.retune(); fader.update(now) }
@@ -63,7 +91,14 @@ import Foundation
             guard let self else { return }
             now = $0; queue = localPlayer.upNext; discord.update($0); fader.update($0)
         }
-        host.mixes = { [weak self] in self?.picks?.mixes ?? [] }
+        radio.onError = { [weak self] in self?.error = $0 }
+        radio.onState = { [weak self] in self?.showRadio() }
+        radio.onSong = { [weak self] in self?.match($0) }
+        programme.mixes = { [weak self] in self?.picks?.mixes ?? [] }
+        host.ready = { [weak self] in await self?.waitForFinds() }
+        host.plan = { [weak self] in self?.programme.next(opening: $0) }
+        host.started = { [weak self] in self?.programme.started($0); self?.fillCrate() }
+        host.failed = { [weak self] in self?.error = "Your DJ needs some listening history first. Try again once your mixes appear on Home." }
         host.pause = { [weak self] in self?.engine?.pause() }
         speaker.eleven = eleven
         if !demo { Speaker.tidy() }
@@ -72,10 +107,14 @@ import Foundation
         host.begin = { [weak self] list in
             guard let self else { return }
             if demo { now = NowPlaying(track: list[0], paused: false, positionMs: 0, stamp: Date(), shuffle: false, repeatMode: 0); return }
-            guard let device = engine?.deviceID else { error = "Spotify's player isn't ready, so the host stopped."; stopHost(); return }
+            guard let device = engine?.deviceID else { error = "Spotify's player isn't ready, so the DJ stopped."; stopHost(); return }
             let old = now?.track.uri
-            playingCollection = nil; engine?.activate(); playList(list.map(\.uri), device: device); makeSureItPlays(list, old: old, device: device)
+            playingCollection = nil; engine?.activate(); playList(list.map(\.uri), device: device); StartLog.add("set handed to Spotify"); makeSureItPlays(list, old: old, device: device)
         }
+        charts.lookUp = { [weak self] in try await self?.api.find($0) }
+        charts.found = { [weak self] in self?.checkHearts($0) }
+        similar.lookUp = { [weak self] in try await self?.api.find($0) }
+        similar.found = { [weak self] in self?.checkHearts($0) }
         discord.onStatus = { [weak self] s in Task { @MainActor in self?.discordStatus = s } }
         if demo { loadDemo(); return }
         discord.configure(clientID: Prefs.discordClientID)
@@ -95,10 +134,11 @@ import Foundation
     }
 
     func signOut() {
-        stopHost(); localPlayer.stop(); checked = []
+        stopHost(); quiet(); checked = []
         loadTask?.cancel(); engine?.stop(); engine = nil; discord.update(nil); auth.signOut()
-        signedIn = false; busy = false; playerReady = false; now = nil; userName = ""; userPicture = nil
+        signedIn = false; busy = false; playerReady = false; now = nil; userName = ""; userPicture = nil; userID = ""; owners = [:]; notice = nil; naming = nil
         playlists = []; albums = []; tracks = []; results = .init(); savedURIs = []; queue = []; queueOpen = false; recents = []; if !demo { Prefs.recents = [] }; playingCollection = nil
+        filling?.cancel(); filling = nil; crate.forget(); chartStart?.cancel(); editingFolder = nil; lyricsOpen = false; lyrics.clear()
         picks = nil; picksState = .idle; if !demo { HomePicks.forget() }
         history = []; canGoBack = false; screen = .home
     }
@@ -114,7 +154,7 @@ import Foundation
         e.onError = { [weak self] in self?.error = $0 }
         e.onState = { [weak self] in self?.stateChanged($0) }
         engine = e
-        perform { [self] in (userName, userPicture) = try await api.profile() }
+        perform { [self] in let me = try await api.profile(); userID = me.id; userName = me.name; userPicture = me.picture; if picks != nil { fillCrate() } }
         loadLibrary()
         loadScreen()
     }
@@ -136,7 +176,8 @@ import Foundation
         perform { [self] in
             do {
                 async let p = api.playlists(), a = api.savedAlbums()
-                (playlists, albums) = try await (p, a); library = .loaded
+                let mine = try await p
+                albums = try await a; keep(mine); library = .loaded
                 loadPicks()
             } catch { library = .failed; throw error }
         }
@@ -145,13 +186,13 @@ import Foundation
     func loadPicks(fresh: Bool = false) {
         guard !demo, signedIn, picksState != .loading else { return }
         if picks == nil { picks = HomePicks.cached(); checkHearts(picks?.topSongs ?? []) }
-        if !fresh, let p = picks, Date().timeIntervalSince(p.made) < HomePicks.maxAge { return }
+        if !fresh, let p = picks, Date().timeIntervalSince(p.made) < HomePicks.maxAge { fillCrate(); return }
         picksState = .loading
         Task {
             do {
                 let p = try await HomePicks.make(api: api, saved: Set(albums.map(\.uri)))
                 guard signedIn else { return }
-                picks = p; p.store(); picksState = .idle; checkHearts(p.topSongs)
+                picks = p; p.store(); picksState = .idle; checkHearts(p.topSongs); fillCrate()
             } catch { if signedIn { picksState = .failed; if fresh { report(error) } } }
         }
     }
@@ -169,6 +210,7 @@ import Foundation
         if isPinned(c) { pins.removeAll { $0 == c.uri } } else if canPin(c) { pins.append(c.uri) }
         if !demo { Prefs.pins = pins }
     }
+    func unpin(_ uri: String) { guard pins.contains(uri) else { return }; pins.removeAll { $0 == uri }; if !demo { Prefs.pins = pins } }
     func movePin(_ c: Collection, by step: Int) {
         let shown = pinned.map(\.uri)
         guard let i = shown.firstIndex(of: c.uri), shown.indices.contains(i + step),
@@ -177,13 +219,26 @@ import Foundation
         if !demo { Prefs.pins = pins }
     }
 
+    /// Between Spotify's updates the position is worked out from the clock. This compares it with the player itself.
+    func checkPosition() async {
+        guard !demo, !localPlayer.active, !radio.active, let n = now, !n.paused, let engine else { return }
+        let t0 = Date(), s = await engine.snapshot(), took = Date().timeIntervalSince(t0), middle = t0.addingTimeInterval(took / 2)
+        guard let s, took < 0.5, !s.paused, s.uri == now?.track.uri, now?.stamp == n.stamp else { return }
+        let off = s.positionMs - n.position(at: middle)
+        guard abs(off) > 60 else { return }
+        StartLog.add("position was off by \(off)ms")
+        now?.positionMs = s.positionMs; now?.stamp = middle
+    }
+    private func loadLyrics() { if !demo { lyrics.load(now?.track.isRadio == true ? nil : now?.track) } }
     func open(_ s: Screen) {
+        lyricsOpen = false
         guard s != screen else { return }
         if s == .home { loadPicks() }
         history.append(screen); if history.count > 30 { history.removeFirst() }
         canGoBack = true; screen = s; loadScreen()
     }
     func goBack() {
+        if lyricsOpen { lyricsOpen = false; return }
         guard let s = history.popLast() else { return }
         canGoBack = !history.isEmpty; screen = s; loadScreen()
     }
@@ -250,7 +305,7 @@ import Foundation
     }
 
     /// Finds out which of these are liked, once per song.
-    private func checkHearts(_ list: [Track]) {
+    func checkHearts(_ list: [Track]) {
         var seen = Set<String>()
         let uris = list.map(\.uri).filter { $0.hasPrefix("spotify:track:") && !checked.contains($0) && seen.insert($0).inserted }
         guard !demo, !uris.isEmpty else { return }
@@ -261,20 +316,144 @@ import Foundation
         }
     }
 
+    // MARK: song menu
+    private func keep(_ list: [SpotifyAPI.Owned]) {
+        playlists = list.map(\.item)
+        owners = Dictionary(list.map { ($0.item.uri, ($0.owner, $0.shared)) }, uniquingKeysWith: { a, _ in a })
+    }
+    /// By address, because a playlist's song count can change while it is open.
+    func isShowing(_ c: Collection) -> Bool { if case .collection(let open) = screen { return open.uri == c.uri }; return false }
+    func canEdit(_ c: Collection) -> Bool {
+        guard c.kind == .playlist else { return false }
+        if demo { return playlists.contains { $0.uri == c.uri } }
+        guard let o = owners[c.uri] else { return false }
+        return o.shared || (!userID.isEmpty && o.owner == userID)
+    }
+    var editablePlaylists: [Collection] { playlists.filter(canEdit) }
+    /// The playlist on screen, if songs can be taken out of it.
+    var openPlaylist: Collection? { if case .collection(let c) = screen, canEdit(c) { return c }; return nil }
+
+    func tell(_ text: String) {
+        noticeEnds?.cancel(); notice = text
+        noticeEnds = Task { try? await Task.sleep(nanoseconds: 3_000_000_000); if !Task.isCancelled { notice = nil } }
+    }
+    func add(_ t: Track, to c: Collection) {
+        guard !t.isLocal, !t.isRadio else { return }
+        if demo { tell("Added to \(c.title)"); return }
+        perform { [self] in
+            try await api.add(t.uri, to: c)
+            if case .collection(let open) = screen, open.uri == c.uri, nextOffset == nil, !busy, !tracks.contains(where: { $0.uri == t.uri }) { tracks.append(t) }
+            tell("Added to \(c.title)")
+            if let fresh = try? await api.playlists() { keep(fresh) }        // song counts
+        }
+    }
+    func remove(_ t: Track, from c: Collection) {
+        if demo { tracks.removeAll { $0.uri == t.uri }; tell("Removed from \(c.title)"); return }
+        perform { [self] in
+            try await api.remove(t.uri, from: c)
+            if case .collection(let open) = screen, open.uri == c.uri, tracks.contains(where: { $0.uri == t.uri }) {
+                tracks.removeAll { $0.uri == t.uri }
+                if let n = nextOffset { nextOffset = max(0, n - 1) }         // everything after it moved up one
+            }
+            tell("Removed from \(c.title)")
+            if let fresh = try? await api.playlists() { keep(fresh) }
+        }
+    }
+    func createPlaylist(_ name: String, with t: Track) {
+        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
+        if demo { tell("Added to \(name)"); return }
+        perform { [self] in
+            let c = try await api.createPlaylist(name)
+            playlists.insert(c, at: 0); owners[c.uri] = (userID, false)
+            try await api.add(t.uri, to: c)
+            tell("Added to \(name)")
+            if let fresh = try? await api.playlists(), fresh.contains(where: { $0.item.uri == c.uri }) { keep(fresh) }
+        }
+    }
+    func canQueue(_ t: Track) -> Bool { t.isLocal ? localPlayer.active : (now != nil && now?.track.isRadio != true && !localPlayer.active && playerReady) }
+    func addToQueue(_ t: Track) {
+        guard canQueue(t) else { return }
+        if t.isLocal { localPlayer.enqueue(t); tell("Added to queue"); return }
+        if demo { queue.insert(t, at: 0); tell("Added to queue"); return }
+        guard let device = engine?.deviceID else { return }
+        perform { [self] in
+            host.guests.insert(t.uri)
+            try await api.addToQueue(t.uri, device: device); tell("Added to queue"); refreshQueue()
+        }
+    }
+    func goToAlbum(_ t: Track) {
+        func show(_ t: Track, _ id: String) { open(.collection(Collection(id: id, uri: "spotify:album:\(id)", kind: .album, title: t.album, subtitle: t.artist, artworkURL: t.artworkURL))) }
+        if let id = t.albumID { show(t, id); return }
+        perform { [self] in let full = try await api.track(t.spotifyID); if let id = full.albumID { show(full, id) } }
+    }
+    func showSimilar(to t: Track) { open(.similar(t)) }
+    func loadSimilar(_ t: Track) {
+        if demo { similar.show(tracks.filter { $0.uri != t.uri }); return }
+        similar.load(t.uri) { [similarSongs] in try await similarSongs.find(t) }
+    }
+    func goToArtist(_ t: Track, _ a: ArtistRef? = nil) {
+        if let a = a ?? t.artists?.first { open(.artist(Artist(id: a.id, name: a.name, artworkURL: nil))); return }
+        if t.isUnmatched {          // a chart song that hasn't been found on Spotify yet
+            perform { [self] in
+                let song = try await api.find(ChartSong(id: "", isrc: nil, title: t.title, artist: t.artist, album: "", seconds: t.durationMs / 1000, art: nil))
+                if let a = song?.artists?.first { open(.artist(Artist(id: a.id, name: a.name, artworkURL: nil))) } else { error = "\(t.artist) couldn't be found on Spotify." }
+            }
+            return
+        }
+        perform { [self] in if let a = try await api.track(t.spotifyID).artists?.first { open(.artist(Artist(id: a.id, name: a.name, artworkURL: nil))) } }
+    }
+    /// Streams by song. Empty if the artist isn't covered, nil if the counts can't be reached.
+    func streams(of songs: [Track], by a: Artist) async -> [String: Int]? {
+        if demo { return Dictionary(songs.enumerated().map { ($1.uri, 184_203_771 / ($0 + 1)) }, uniquingKeysWith: max) }
+        guard !songs.isEmpty else { return nil }
+        let found: StreamCounts.Totals?
+        do { found = try await streamCounts.totals(for: a.id) } catch { return nil }
+        guard let t = found else { return [:] }
+        return Dictionary(songs.compactMap { s in t.plays(s).map { (s.uri, $0) } }, uniquingKeysWith: max)
+    }
+    func details(of a: Artist) async throws -> (artist: Artist, songs: [Track], releases: [Collection]) {
+        if demo { return (a, tracks.filter { $0.artist == a.name }, albums) }
+        async let full = api.artist(a.id), songs = api.songs(by: a), releases = api.releases(by: a)
+        let r = try await (full, songs, releases)
+        checkHearts(r.1)
+        return (r.0, r.1, r.2.sorted { $0.date > $1.date }.map(\.album))
+    }
+
     // MARK: host
     func startHost() {
         guard demo || engine?.deviceID != nil else { error = "The player is still starting. Try again in a moment."; return }
-        localPlayer.stop(); engine?.activate(); playingCollection = nil
+        quiet(); engine?.activate(); playingCollection = nil
         if !demo, let n = now, n.repeatMode != 0, let d = engine?.deviceID { perform { [self] in try await api.setRepeat(0, device: d) } }
-        if !host.start() { error = "Your host needs some listening history first. Try again once your mixes appear on Home." }
+        programme.reset(); host.start()
+    }
+    /// Looks for more new artists in the background when the DJ is running low.
+    private func fillCrate() {
+        guard !demo, signedIn, !userID.isEmpty, library == .loaded, filling == nil, crate.low || crate.chartsOld else { return }
+        let mine = editablePlaylists, latest = picks?.latest ?? []
+        filling = Task {
+            if crate.low { do { try await crate.fill(api: api, playlists: mine, latest: latest) } catch { StartLog.add("finding new artists stopped early") } }
+            if !Task.isCancelled { await crate.follow(charts, api: api) }
+            StartLog.add("new artists ready: \(crate.fresh.count), from charts: \(crate.charting.count)"); filling = nil
+        }
+    }
+    /// The first time takes a while, because the whole library is read to know what counts as new.
+    private func waitForFinds() async {
+        guard !demo else { return }
+        let end = Date().addingTimeInterval(40)
+        var asked = false
+        while crate.fresh.count < Crate.enough, Date() < end, !Task.isCancelled {
+            if filling == nil { if asked { return }; fillCrate(); asked = filling != nil }
+            try? await Task.sleep(nanoseconds: 200_000_000)
+        }
     }
     func stopHost() { host.stop(); speaker.hush(); starting?.cancel() }
-    private func makeSureItPlays(_ list: [Track], old: String?, device: String) {
+    private func makeSureItPlays(_ list: [Track], old: String?, device: String, patience: Double = 5) {
         starting?.cancel()
-        StartLog.add("set handed to Spotify")
-        let watch = StartWatch(look: { [weak self] in await self?.engine?.snapshot() }, resume: { [weak self] in self?.engine?.resume() }, toggle: { [weak self] in self?.engine?.toggle() },
+        var watch = StartWatch(look: { [weak self] in await self?.engine?.snapshot() }, resume: { [weak self] in self?.engine?.resume() }, toggle: { [weak self] in self?.engine?.toggle() },
                                resend: { [weak self] in self?.playList(list.map(\.uri), device: device) },
                                wanted: { [weak self] in self.map { $0.host.active && !$0.host.speaking } ?? false }, note: StartLog.add)
+        watch.patience = patience
         starting = Task { await watch.run(set: list, old: old) }
     }
     func changeSet() { host.nextSet() }
@@ -290,19 +469,19 @@ import Foundation
         startLocal(t, from: list, shuffled: shuffled)
     }
     private func startLocal(_ t: Track, from list: [Track], shuffled: Bool? = nil) {
-        stopHost(); engine?.pause(); playingCollection = nil
+        stopHost(); radio.stop(); engine?.pause(); playingCollection = nil
         localPlayer.play(t, from: list.filter(\.isLocal), shuffled: shuffled)
     }
     /// `list` is the visible list the track was picked from.
     func play(_ track: Track, from list: [Track]) {
         if track.isLocal { startLocal(track, from: list); return }
         stopHost()
-        if demo { now = NowPlaying(track: track, paused: false, positionMs: 0, stamp: Date(), shuffle: false, repeatMode: 0); return }
+        if demo { quiet(); now = NowPlaying(track: track, paused: false, positionMs: 0, stamp: Date(), shuffle: false, repeatMode: 0); return }
         guard let device = engine?.deviceID else { error = "The player is still starting. Try again in a moment."; return }
         engine?.activate()
         if case .collection(let c) = screen { noteRecent(c) } else { playingCollection = nil }
         if case .collection(let c) = screen, c.kind != .mix {
-            localPlayer.stop()
+            quiet()
             perform { [self] in try await api.play(contextURI: c.uri, trackURI: track.uri, device: device) }
         } else {
             let i = list.firstIndex(of: track) ?? 0
@@ -310,9 +489,55 @@ import Foundation
             playList(Array(uris), device: device)
         }
     }
+    // MARK: radio
+    /// Everything that isn't Spotify stops before Spotify plays.
+    private func quiet() { localPlayer.stop(); radio.stop(); matching?.cancel(); radioSong = nil }
+    /// Picking the station that's already on pauses it.
+    func play(_ s: Station, from list: [Station]) {
+        if now?.track.uri == s.uri, radio.active || demo { togglePlay(); return }
+        chartStart?.cancel(); stopHost(); engine?.pause(); localPlayer.stop(); playingCollection = nil; queue = []; fader.update(nil)
+        if demo { now = NowPlaying(track: Track(uri: s.uri, title: s.name, artist: s.detail(), album: s.name, durationMs: 0, artworkURL: nil), paused: false, positionMs: 0, stamp: Date(), shuffle: false, repeatMode: 0); return }
+        radio.play(s, from: list); stations.played(s)
+    }
+    private func showRadio() {
+        guard let s = radio.station else { return }
+        let t = Track(uri: s.uri, title: radio.song?.title ?? s.name, artist: radio.on && !radio.connected ? "Connecting" : radio.song.map { "\($0.artist) · \(s.name)" } ?? radio.note ?? s.detail(),
+                      album: s.name, durationMs: 0, artworkURL: radioSong?.artworkURL ?? s.logo)
+        now = NowPlaying(track: t, paused: !radio.on, positionMs: 0, stamp: radio.started, shuffle: false, repeatMode: 0)
+        discord.update(now)
+    }
+    /// Finds the song that's on, so it can be liked or added to a playlist. Waits a moment, because some stations flash through titles.
+    private func match(_ song: RadioPlayer.Song?) {
+        matching?.cancel(); radioSong = nil
+        guard let song, !demo else { return }
+        matching = Task {
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard !Task.isCancelled, let t = try? await api.find(ChartSong(id: "", isrc: nil, title: song.title, artist: song.artist, album: "", seconds: 0, art: nil)), !Task.isCancelled, radio.song == song else { return }
+            radioSong = t; checkHearts([t]); showRadio()
+        }
+    }
+    /// One song by itself, whatever page is open.
+    func playAlone(_ t: Track) {
+        stopHost()
+        guard let device = engine?.deviceID else { error = "The player is still starting. Try again in a moment."; return }
+        engine?.activate(); playingCollection = nil; playList([t.uri], device: device)
+    }
+    /// Plays the chart from one of its places, once its next songs are found on Spotify.
+    func playChart(_ i: Int, shuffled: Bool = false, in store: ChartStore? = nil) {
+        let store = store ?? charts
+        chartStart?.cancel()
+        chartStart = Task {
+            do {
+                let list = try await store.playable(from: i, shuffled: shuffled)
+                guard !Task.isCancelled else { return }
+                guard let first = list.first else { error = "None of these songs could be found on Spotify."; return }
+                play(first, from: list)
+            } catch { if !Task.isCancelled { report(error) } }
+        }
+    }
     /// Plays exactly this order. Shuffled lists arrive already shuffled.
     private func playList(_ uris: [String], device: String) {
-        localPlayer.stop()
+        quiet()
         perform { [self] in
             if now?.shuffle == true { try await api.setShuffle(false, device: device) }
             try await api.play(uris: uris, device: device)
@@ -330,7 +555,7 @@ import Foundation
             playList(uris, device: device)
             return
         }
-        localPlayer.stop()
+        quiet()
         perform { [self] in
             if shuffled || now?.shuffle == true { try await api.setShuffle(shuffled, device: device) }
             try await api.play(contextURI: c.uri, trackURI: nil, device: device)
@@ -349,6 +574,7 @@ import Foundation
     }
     func refreshQueue() {
         if localPlayer.active { queue = localPlayer.upNext; return }
+        if radio.active { queue = []; return }
         guard !demo, queueOpen, now != nil else { return }
         perform { [self] in queue = try await api.queue() }
     }
@@ -356,32 +582,50 @@ import Foundation
         starting?.cancel()                              // the listener's own choice wins
         if host.speaking, speaker.talking { speaker.hush(); return }      // skips the talking
         if localPlayer.active { localPlayer.toggle(); return }
+        if radio.active { radio.toggle(); return }
         if demo { now?.positionMs = now?.position(at: Date()) ?? 0; now?.stamp = Date(); now?.paused.toggle(); return }
         engine?.toggle()
     }
     func next() {
-        if localPlayer.active { localPlayer.next() } else if host.speaking, speaker.talking { speaker.hush() } else if host.onLastSong { host.nextSet() } else { engine?.next() }
+        if localPlayer.active { localPlayer.next() } else if radio.active { stepRadio(1) } else if host.active { skipInSet() } else { engine?.next() }
     }
-    func previous() { if localPlayer.active { localPlayer.previous() } else { engine?.previous() } }
+    /// Skipping while the DJ is on. Spotify sometimes stops instead of moving on, so this makes sure the next song really plays.
+    private func skipInSet() {
+        if host.speaking {
+            if speaker.talking { speaker.hush() } else if host.setTitle.isEmpty { engine?.next() }      // still picking the first set
+            return
+        }
+        starting?.cancel()
+        let left = host.remaining
+        guard !host.onLastSong, !left.isEmpty, let device = engine?.deviceID else { StartLog.add("skipped the last song, new set"); host.nextSet(); return }
+        StartLog.add("skipped, \(left.count) left")
+        engine?.activate(); engine?.next()
+        makeSureItPlays(left, old: now?.track.uri, device: device, patience: 1.5)
+    }
+    func previous() { if localPlayer.active { localPlayer.previous() } else if radio.active { stepRadio(-1) } else { engine?.previous() } }
+    private func stepRadio(_ by: Int) { radio.step(by); if let s = radio.station { stations.played(s) } }
     func seek(toMs ms: Int) {
+        guard now?.track.isRadio != true else { return }
         if localPlayer.active { localPlayer.seek(ms); return }
         now?.positionMs = ms; now?.stamp = Date(); fader.update(now); engine?.seek(ms)
     }
-    func setVolume(_ v: Double) { volume.value = v; Prefs.volume = v; engine?.setVolume(v * fader.gain); localPlayer.setVolume(v) }
+    func setVolume(_ v: Double) { volume.value = v; Prefs.volume = v; engine?.setVolume(v * fader.gain); localPlayer.setVolume(v); radio.setVolume(v) }
     func toggleShuffle() {
+        guard now?.track.isRadio != true else { return }
         if localPlayer.active { localPlayer.toggleShuffle(); return }
         if demo { now?.shuffle.toggle(); return }
         guard let n = now, let d = engine?.deviceID else { return }
         perform { [self] in try await api.setShuffle(!n.shuffle, device: d) }
     }
     func cycleRepeat() {
+        guard now?.track.isRadio != true else { return }
         if localPlayer.active { localPlayer.cycleRepeat(); return }
         if demo { now?.repeatMode = ((now?.repeatMode ?? 0) + 1) % 3; return }
         guard let n = now, let d = engine?.deviceID else { return }
         perform { [self] in try await api.setRepeat((n.repeatMode + 1) % 3, device: d) }
     }
     func toggleSaved(_ track: Track) {
-        guard !track.isLocal else { return }
+        guard !track.isLocal, !track.isRadio else { return }
         let save = !savedURIs.contains(track.uri)
         if demo { if save { savedURIs.insert(track.uri) } else { savedURIs.remove(track.uri) }; return }
         perform { [self] in
@@ -391,10 +635,10 @@ import Foundation
     }
 
     private func stateChanged(_ n: NowPlaying?) {
-        if localPlayer.active {
+        if localPlayer.active || radio.active {
             // Late news from Spotify about being paused. If it really is playing, it was started from another device.
-            guard let n, !n.paused, Date().timeIntervalSince(localPlayer.started) > 4 else { return }
-            localPlayer.stop()
+            guard let n, !n.paused, Date().timeIntervalSince(max(localPlayer.started, radio.started)) > 4 else { return }
+            quiet()
         }
         let changed = n?.track.uri != now?.track.uri
         now = n; fader.update(n)
@@ -412,7 +656,7 @@ import Foundation
     // MARK: demo (sample data, no account or network)
     private func loadDemo() {
         let names = [("Paper Lanterns","Ona Vale"),("Low Tide","The Quiet Hours"),("Halfway Home","Mirek Sol"),("Copper Wire","Junia Park"),("Night Bus","Ona Vale"),("Slow Orbit","Field Notes"),("Glasshouse","Tamsin Reed"),("Northbound","Mirek Sol"),("Soft Static","Junia Park"),("Last Ferry","The Quiet Hours")]
-        tracks = names.enumerated().map { i, n in Track(uri: "demo:\(i)", title: n.0, artist: n.1, album: "Sample Album \(i % 3 + 1)", durationMs: 170_000 + i * 11_000, artworkURL: nil) }
+        tracks = names.enumerated().map { i, n in Track(uri: "demo:\(i)", title: n.0, artist: n.1, album: "Sample Album \(i % 3 + 1)", durationMs: 170_000 + i * 11_000, artworkURL: nil, albumID: "a\(i % 2)", artists: [ArtistRef(id: n.1, name: n.1)]) }
         playlists = ["Ranked Grind","Late Night Drive","Focus","Sunday Morning"].enumerated().map { Collection(id: "\($0)", uri: "demo:p\($0)", kind: .playlist, title: $1, subtitle: "\(20 + $0 * 7) songs", artworkURL: nil) }
         albums = ["Sample Album 1","Sample Album 2"].enumerated().map { Collection(id: "a\($0)", uri: "demo:a\($0)", kind: .album, title: $1, subtitle: "Ona Vale", artworkURL: nil) }
         results = SearchResults(tracks: tracks, albums: albums, playlists: playlists)
@@ -422,7 +666,15 @@ import Foundation
         picks = HomePicks(mixes: [mix("lately", "Lately, a lot", "What you keep coming back to"), mix("b1", "Ona Vale blend", "With Mirek Sol and Junia Park"), mix("b2", "Mirek Sol blend", "With Junia Park and Tamsin Reed"), mix("dusted", "Dusted off", "Liked songs you may have missed"), mix("years", "Through the years", "Your all-time favourites")],
                           topSongs: Array(tracks.prefix(8)), latest: [album("Harbour Lights", "Ona Vale"), album("Second Winter", "Mirek Sol"), album("Loose Change", "Junia Park"), album("Tin Roof", "Tamsin Reed")],
                           explore: [album("Early Rooms", "Junia Park"), album("Field Days", "Field Notes"), album("Undertow", "The Quiet Hours")])
-        pins = []
+        func find(_ i: Int, _ t: String, _ a: String) -> Find { Find(track: Track(uri: "demo:new\(i)", title: t, artist: a, album: "Shared Rooms", durationMs: 200_000, artworkURL: nil, artists: [ArtistRef(id: a, name: a)]), artist: ArtistRef(id: a, name: a), because: ArtistRef(id: "Ona Vale", name: "Ona Vale")) }
+        crate.stock([find(1, "Tidewater", "Sable Run"), find(2, "Old Signal", "Ferro"), find(3, "Hourglass", "Lune Atelier"), find(4, "Kestrel", "Marlow Pike"), find(5, "Undertone", "Cass Ardent"), find(6, "Brightside Road", "Odd Harbour")])
+        let metal = ArtistRef(id: "genre-464", name: "Metal")
+        crate.stockCharts([("Iron Weather", "Cold Forge"), ("Ember Line", "Nine Harbours"), ("Black Glass", "Vael"), ("Gravel Choir", "Hollow Saints")].enumerated().map { i, n in Find(track: Track(uri: "demo:chart\(i)", title: n.0, artist: n.1, album: "Chart", durationMs: 200_000, artworkURL: nil, artists: [ArtistRef(id: n.1, name: n.1)]), artist: ArtistRef(id: n.1, name: n.1), because: metal) })
+        let sample = ["This is where the lyrics go", "Every word lights up as it is sung", "Click a line to jump to it", "Long lines wrap onto a second row and the light carries on from one row to the next", "Then the page moves along with the song", "And that is the end of the sample"]
+        lyrics.show(Lyrics(lines: Lyrics.withBreaks(sample.enumerated().map { i, s in LyricLine(start: 40_000 + i * 5000, end: 45_000 + i * 5000, words: Lyrics.share(s, from: 40_000 + i * 5000, to: 45_000 + i * 5000)) })), for: tracks[0])
+        pins = []; folders = []; charts.show(tracks)
+        let fm = [("Harbour FM", "AU", "pop"), ("Night Signal", "US", "electronic"), ("Radio Meridian", "GB", "news"), ("Old Town Jazz", "FR", "jazz"), ("The Forge", "SE", "metal"), ("Block Party 98", "US", "hip-hop"), ("Quiet Coast", "NZ", "chillout")].enumerated().map { Station(id: "demo\($0)", name: $1.0, url: URL(string: "https://example.com")!, country: $1.1, tags: [$1.2]) }
+        stations.show(fm, favourites: [fm[4]])
         library = .loaded; signedIn = true; playerReady = true; userName = "Demo"; savedURIs = [tracks[0].uri, tracks[3].uri]
         now = NowPlaying(track: tracks[0], paused: false, positionMs: 48_000, stamp: Date(), shuffle: true, repeatMode: 0)
     }

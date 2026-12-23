@@ -2,11 +2,13 @@ import SwiftUI
 
 /// Column widths, worked out once from the width a row is given, so headings and rows line up.
 private struct Columns {
+    static let plays: CGFloat = 104
     static let gap: CGFloat = 12, inset: CGFloat = 8, slot: CGFloat = 28, art: CGFloat = 38, heart: CGFloat = 28, time: CGFloat = 46
-    let album: CGFloat?, showsTime: Bool
-    init(width: CGFloat, showAlbum: Bool) {
-        album = showAlbum && width >= 520 ? (width * 0.27).rounded() : nil
-        showsTime = width >= 320
+    let album: CGFloat?, showsTime: Bool, showsPlays: Bool
+    init(width: CGFloat, showAlbum: Bool, plays: Bool = false) {
+        album = showAlbum && width >= (plays ? 600 : 520) ? (width * (plays ? 0.17 : 0.27)).rounded() : nil
+        showsPlays = plays && width >= 320
+        showsTime = width >= (plays ? 430 : 320)          // streams matter more on an artist's page
     }
 }
 
@@ -19,6 +21,9 @@ struct TrackRow: View {
     var index: Int?
     var showAlbum = true
     var showArt = true
+    /// On an artist's page: a column for how often each song has been streamed.
+    var showStreams = false
+    var streams: Int?
     let play: () -> Void
     @State private var hover = false
     @FocusState private var focused: Bool
@@ -28,7 +33,7 @@ struct TrackRow: View {
         let playing = current && model.now?.paused == false
         let saved = model.savedURIs.contains(track.uri)
         GeometryReader { g in
-            let cols = Columns(width: g.size.width, showAlbum: showAlbum)
+            let cols = Columns(width: g.size.width, showAlbum: showAlbum, plays: showStreams)
             HStack(spacing: Columns.gap) {
                 if let index {
                     lead(current: current, playing: playing) {
@@ -44,18 +49,23 @@ struct TrackRow: View {
                                 lead(current: current, playing: playing) { EmptyView() }
                             }
                         }
+                        .environment(\.colorScheme, .dark)      // the artwork is darkened, so its symbols stay light
                 }
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(track.title).font(.item).foregroundStyle(current ? Ink.accent : Ink.text).help(track.title)
-                    Text(track.artist).font(.note).foregroundStyle(Ink.dim).help(track.artist)
+                    LongText(text: track.title, size: 13.5, color: current ? Ink.accent : Ink.text, moves: hover || focused, weight: .medium).help(track.title)
+                    ArtistLine(model: model, track: track, size: 12, color: Ink.dim, moves: hover || focused)
                 }
                 .lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
                 if let w = cols.album {
-                    Text(track.album).font(.note).foregroundStyle(Ink.dim).lineLimit(1).help(track.album).frame(width: w, alignment: .leading)
+                    Text(track.album).font(showStreams ? .system(size: 11) : .note).foregroundStyle(Ink.dim).lineLimit(1).help(track.album).frame(width: w, alignment: .leading)
+                }
+                if cols.showsPlays {
+                    Text(streams.map { $0.formatted(.number) } ?? "–").font(.system(size: 13)).monospacedDigit().foregroundStyle(streams == nil ? Ink.dim : Ink.text.opacity(0.85)).lineLimit(1).minimumScaleFactor(0.8)
+                        .help(streams == nil ? "No stream count for this song" : "Streams on Spotify").frame(width: Columns.plays, alignment: .trailing)
                 }
                 SaveButton(model: model, track: track).frame(width: Columns.heart)
                 if cols.showsTime {
-                    Text(clock(track.durationMs)).font(.note).monospacedDigit().foregroundStyle(Ink.dim).lineLimit(1).frame(width: Columns.time, alignment: .trailing)
+                    Text(track.durationMs > 0 ? clock(track.durationMs) : "").font(.note).monospacedDigit().foregroundStyle(Ink.dim).lineLimit(1).frame(width: Columns.time, alignment: .trailing)
                 }
             }
             .padding(.horizontal, Columns.inset).frame(width: g.size.width, height: g.size.height)
@@ -68,20 +78,14 @@ struct TrackRow: View {
         .onKeyPress(.return) { play(); return .handled }
         // One gesture, so selecting never waits to see whether a second click follows.
         .onTapGesture { focused = true; if NSApp.currentEvent?.clickCount == 2 { play() } }
-        .contextMenu {
-            Button(playing ? "Pause" : "Play") { current ? model.togglePlay() : play() }
-            if let u = track.fileURL { Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([u]) }
-                if let s = model.local.source(of: track) { Button("Remove from Lowkey, keep the file") { model.local.remove(s) } }
-            } else {
-                Button(saved ? "Remove from Liked Songs" : "Save to Liked Songs") { model.toggleSaved(track) }
-            }
-        }
+        .contextMenu { SongMenu(model: model, track: track, play: play) }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(track.title), \(track.artist), \(track.album), \(clock(track.durationMs))")
+        .accessibilityLabel("\(track.title), \(track.artist), \(track.album), \(clock(track.durationMs))\(streams.map { ", \($0.formatted(.number)) streams" } ?? "")")
         .accessibilityValue([current ? (playing ? "Playing" : "Paused") : nil, saved ? "Saved" : nil].compactMap { $0 }.joined(separator: ", "))
         .accessibilityAddTraits(.isButton)
         .accessibilityAction { current ? model.togglePlay() : play() }
         .accessibilityAction(named: saved ? "Remove from Liked Songs" : "Save to Liked Songs") { model.toggleSaved(track) }
+        .artistAction(model, track)
     }
 
     /// Play or pause while the row is pointed at or selected, a still mark on the current song, otherwise `rest`.
@@ -98,6 +102,26 @@ struct TrackRow: View {
     }
 }
 
+/// Names the columns above an artist's songs.
+struct StreamHeadings: View {
+    var body: some View {
+        GeometryReader { g in
+            let cols = Columns(width: g.size.width, showAlbum: true, plays: true)
+            HStack(spacing: Columns.gap) {
+                Text("#").frame(width: Columns.slot)
+                Text("Title").frame(maxWidth: .infinity, alignment: .leading)
+                if let w = cols.album { Text("Album").frame(width: w, alignment: .leading) }
+                if cols.showsPlays { Text("Streams").frame(width: Columns.plays, alignment: .trailing) }
+                Color.clear.frame(width: Columns.heart, height: 1)
+                if cols.showsTime { Text("Length").frame(width: Columns.time, alignment: .trailing) }
+            }
+            .font(.note).foregroundStyle(Ink.dim).lineLimit(1).padding(.horizontal, Columns.inset).frame(width: g.size.width, height: g.size.height)
+        }
+        .frame(height: 30).overlay(alignment: .bottom) { Ink.line.frame(height: 1).padding(.horizontal, Columns.inset) }
+        .padding(.bottom, 6).accessibilityHidden(true)
+    }
+}
+
 // MARK: page
 /// A playlist, an album, or Liked Songs when `collection` is nil.
 struct TracksPage: View {
@@ -108,7 +132,7 @@ struct TracksPage: View {
 
     init(model: AppModel, collection: Collection?) {
         self.model = model; self.collection = collection
-        _tint = State(initialValue: collection.map { $0.artworkURL == nil ? Cover.hue($0.title, 0.55, 0.36) : Ink.raised } ?? Color(red: 0.40, green: 0.20, blue: 0.11))
+        _tint = State(initialValue: collection.map { $0.artworkURL == nil ? ArtStore.header(Cover.angle($0.title), 0.55, 0.36) : Ink.raised } ?? Ink.both(Color(red: 0.40, green: 0.20, blue: 0.11), Color(red: 0.99, green: 0.83, blue: 0.72)))
     }
 
     private var title: String { collection?.title ?? "Liked Songs" }
@@ -153,6 +177,7 @@ struct TracksPage: View {
     // MARK: header
     private func header(compact: Bool) -> some View {
         VStack(alignment: .leading, spacing: 16) {
+            BackLink(model: model)
             HStack(alignment: compact ? .center : .bottom, spacing: compact ? 14 : 24) {
                 Group {
                     if let c = collection { Artwork(url: c.artworkURL, seed: c.title, side: 184, radius: Radius.card) } else { LikedCover() }
@@ -240,12 +265,12 @@ private struct LikedCover: View {
     var body: some View {
         Canvas { g, size in
             let w = size.width
-            g.fill(Path(CGRect(origin: .zero, size: size)), with: .color(Ink.accent))
+            g.fill(Path(CGRect(origin: .zero, size: size)), with: .color(Ink.brand))
             g.fill(Path(ellipseIn: CGRect(x: w * 0.42, y: -w * 0.32, width: w * 0.9, height: w * 0.9)), with: .color(.white.opacity(0.20)))
-            g.fill(Path { p in p.move(to: CGPoint(x: 0, y: w * 0.45)); p.addLine(to: CGPoint(x: w * 0.55, y: w)); p.addLine(to: CGPoint(x: 0, y: w)) }, with: .color(Ink.onAccent.opacity(0.28)))
-            g.fill(Path(CGRect(x: w * 0.72, y: w * 0.72, width: w * 0.28, height: w * 0.28)), with: .color(Ink.onAccent.opacity(0.16)))
+            g.fill(Path { p in p.move(to: CGPoint(x: 0, y: w * 0.45)); p.addLine(to: CGPoint(x: w * 0.55, y: w)); p.addLine(to: CGPoint(x: 0, y: w)) }, with: .color(Ink.onBrand.opacity(0.28)))
+            g.fill(Path(CGRect(x: w * 0.72, y: w * 0.72, width: w * 0.28, height: w * 0.28)), with: .color(Ink.onBrand.opacity(0.16)))
         }
-        .overlay { Image(systemName: "heart.fill").font(.system(size: 68, weight: .bold)).foregroundStyle(Ink.onAccent) }
+        .overlay { Image(systemName: "heart.fill").font(.system(size: 68, weight: .bold)).foregroundStyle(Ink.onBrand) }
         .clipShape(RoundedRectangle(cornerRadius: Radius.card)).accessibilityHidden(true)
     }
 }
