@@ -160,6 +160,9 @@ struct DJSet { let title: String, songs: [Track], line: String }
     /// Call once a set really starts.
     func started(_ s: DJSet) { heard.formUnion(s.songs.map(\.uri)); crate.introduced(s.songs) }
 
+    /// Songs from a set that was on before Lowkey was closed.
+    func remember(_ songs: [Track]) { heard.formUnion(songs.map(\.uri)) }
+
     /// Songs the listener has, forgotten ones first when asked for.
     private func yours(_ ids: [String] = ["lately", "years", "dusted"]) -> [Track] {
         let all = mixes().filter { ids.contains($0.cover.id) }.flatMap(\.tracks)

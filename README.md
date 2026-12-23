@@ -55,7 +55,7 @@ Select the speech bubble in the player bar, or press Cmd-L. Words light up as th
 Open Settings, find **On this Mac** and choose **Import** to add folders or songs (MP3, M4A, AAC, FLAC, WAV, AIFF). The files stay where they are and are never uploaded.
 
 ## DJ
-Select **DJ** in the sidebar. It plays short sets, says what's coming, and mixes your music with artists who aren't in your library. Sets come from six shows: Door to Door, Strangers, Side by Side, Homecoming, Fresh Ink and Chart Watch.
+Select **DJ** in the sidebar. It plays short sets, says what's coming, and mixes your music with artists who aren't in your library. Sets come from six shows: Door to Door, Strangers, Side by Side, Homecoming, Fresh Ink and Chart Watch. One set follows another until you turn it off or play something else, and it stays on if you close Lowkey and open it again.
 
 New artists come from the records your favourite artists share with other people, such as compilations, soundtracks and guest spots, and from the genre charts closest to your library. To know who is new to you, Lowkey reads your top songs, your 1,500 most recent liked songs and your own playlists about once a week, so the first start can take a little while. The results stay on this Mac.
 

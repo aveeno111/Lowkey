@@ -104,6 +104,8 @@ import Foundation
         host.plan = { [weak self] in self?.programme.next(opening: $0) }
         host.started = { [weak self] in self?.programme.started($0); self?.fillCrate() }
         host.failed = { [weak self] in self?.error = "Your DJ needs some listening history first. Try again once your mixes appear on Home." }
+        host.note = { [weak self] in if self?.demo == false { StartLog.add($0) } }
+        host.nudge = { [weak self] in self?.makeSureItPlays($0, old: nil) }
         host.pause = { [weak self] in self?.engine?.pause() }
         speaker.eleven = eleven
         if !demo { Speaker.tidy() }
@@ -459,14 +461,27 @@ import Foundation
             try? await Task.sleep(nanoseconds: 200_000_000)
         }
     }
-    func stopHost() { host.stop(); speaker.hush(); starting?.cancel() }
+    func stopHost() {
+        host.stop(); speaker.hush(); starting?.cancel()
+        if resting?.dj != nil { resting?.dj = nil; place = resting; place?.save() }
+    }
+    private var tidied = Date.distantPast
+    /// Shuffle would mix up a set and repeat would never let it end. Both can be left on from before, or switched on from another device.
+    private func keepInOrder(_ n: NowPlaying) {
+        guard host.active, !host.speaking, n.shuffle || n.repeatMode != 0, Date().timeIntervalSince(tidied) > 5, let d = engine?.deviceID else { return }
+        tidied = Date()
+        perform { [self] in
+            if n.shuffle { try? await api.setShuffle(false, device: d) }
+            if n.repeatMode != 0 { try? await api.setRepeat(0, device: d) }
+        }
+    }
     private func makeSureItPlays(_ list: [Track], old: String?, patience: Double = 5) {
         starting?.cancel()
         var watch = StartWatch(look: { [weak self] in await self?.engine?.snapshot() }, resume: { [weak self] in self?.engine?.resume() }, toggle: { [weak self] in self?.engine?.toggle() },
                                resend: { [weak self] in self?.playList(list.map(\.uri)) },
                                wanted: { [weak self] in self.map { $0.host.active && !$0.host.speaking } ?? false }, note: StartLog.add)
         watch.patience = patience
-        starting = Task { await watch.run(set: list, old: old) }
+        starting = Task { if await !watch.run(set: list, old: old), !Task.isCancelled { host.retry() } }
     }
     func changeSet() { host.nextSet() }
     private var hostVolume: Double { min(1, max(0.25, volume.value) * audio.hostLevel) }
@@ -663,7 +678,7 @@ import Foundation
         let changed = n.track.uri != now?.track.uri || resting != nil
         resting = nil; now = n; fader.update(n); remember()
         if !host.speaking { discord.update(n) }
-        host.observe(n)
+        host.observe(n); keepInOrder(n)
         if changed { refreshQueue() }
         if changed {
             let uri = n.track.uri
@@ -682,7 +697,7 @@ import Foundation
         if n.track.isRadio { guard let s = radio.station else { return }; from = .station(s) }
         else if n.track.isLocal { guard localPlayer.active else { return }; from = .local(localPlayer.around) }
         else { from = source ?? .list([n.track.uri]) }
-        let p = Place(source: from, track: n.track, positionMs: n.track.isRadio ? 0 : n.position(at: Date()), shuffle: n.shuffle, repeatMode: n.repeatMode, collection: playingCollection)
+        let p = Place(source: from, track: n.track, positionMs: n.track.isRadio ? 0 : n.position(at: Date()), shuffle: n.shuffle, repeatMode: n.repeatMode, collection: playingCollection, dj: n.track.isRadio || n.track.isLocal ? nil : host.keep)
         if p != place { place = p; p.save() }
     }
     /// Shows the place paused in the player. Nothing is loaded until play is pressed.
@@ -690,11 +705,18 @@ import Foundation
         resting = p; source = p.source; playingCollection = p.collection; queue = []
         now = NowPlaying(track: p.track, paused: true, positionMs: Place.start(p.positionMs, of: p.track.durationMs), stamp: Date(), shuffle: p.shuffle, repeatMode: p.repeatMode)
         resting?.positionMs = now?.positionMs ?? 0
-        fader.update(nil); discord.update(nil); host.observe(now)
+        fader.update(nil); discord.update(nil)
+        if host.active { host.hold() } else if let d = p.dj { host.restore(d, at: p.track); programme.remember(d.songs) }
     }
     /// Plays on from the place. `step` 1 moves to the song after it, -1 to its beginning.
     private func pickUp(_ step: Int = 0) {
-        guard let p = resting, !picking else { return }
+        guard var p = resting, !picking else { return }
+        if host.active {
+            if step > 0, host.onLastSong { host.nextSet(); return }
+            let all = host.keep?.songs.map(\.uri) ?? []
+            if all.contains(p.track.uri) { p.source = .list(all); source = p.source }
+            p.shuffle = false; p.repeatMode = 0
+        }
         let ms = step == 0 ? p.positionMs : 0
         switch p.source {
         case .station(let s): play(s, from: [s])

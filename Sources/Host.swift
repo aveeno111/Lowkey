@@ -16,8 +16,12 @@ import SwiftUI
     var say: (String) async -> Void = { _ in }
     var prepare: (String, Bool) async -> Void = { _, _ in }      // gets a line ready; true when someone is waiting for it
 
+    var nudge: ([Track]) -> Void = { _ in }          // makes sure the first of these, already loaded, really plays
+    var note: (String) -> Void = { _ in }
+
     private var songs: [Track] = []
-    private var ending: Task<Void, Never>?, talk: Task<Void, Never>?
+    private var ending: Task<Void, Never>?, talk: Task<Void, Never>?, stuck: Task<Void, Never>?
+    private var lastSeen: NowPlaying?, strangers = 0, tries = 0, warmed = false
     private var expectedEnd: Date?, sawSet = false
     private var upcoming: DJSet?
     private var warm: Task<Void, Never>?
@@ -32,57 +36,102 @@ import SwiftUI
 
     func start() {
         guard !active else { return }
-        guests = []; songs = []; upcoming = nil
+        guests = []; songs = []; upcoming = nil; warmed = false
         active = true; nextSet(opening: true)
     }
     func stop() {
-        active = false; speaking = false; ending?.cancel(); talk?.cancel(); warm?.cancel(); upcoming = nil; setTitle = ""; songs = []; current = nil; expectedEnd = nil
+        active = false; speaking = false; ending?.cancel(); talk?.cancel(); warm?.cancel(); stuck?.cancel(); upcoming = nil; warmed = false; sawSet = false; setTitle = ""; songs = []; current = nil; expectedEnd = nil
+    }
+    /// The set as it is, for picking up later.
+    var keep: DJPlace? { active ? DJPlace(title: setTitle, songs: songs) : nil }
+    /// Turns the DJ back on with a set from before Lowkey was closed. Nothing plays until the listener presses play.
+    func restore(_ p: DJPlace, at t: Track) {
+        stop(); guests = []; tries = 0; lastSeen = nil; strangers = 0
+        songs = p.songs; if find(t) == nil { songs = [t] }
+        active = true; sawSet = true; reached = 0; setTitle = p.title; current = find(t)?.uri
+    }
+    /// Spotify's player has gone. The set waits, unless it had just finished anyway.
+    func hold() {
+        guard active, !speaking else { return }
+        let over = expectedEnd.map { abs($0.timeIntervalSinceNow) < 4 } ?? false
+        ending?.cancel(); stuck?.cancel(); expectedEnd = nil; lastSeen = nil
+        if over { nextSet() }
+    }
+    /// The current song and the rest of the set.
+    var fromHere: [Track] { songs.firstIndex { $0.uri == current }.map { Array(songs[$0...]) } ?? songs }
+    /// The set never got going, for example because the connection dropped. Asks for it again a few times.
+    func retry() {
+        guard active, !speaking, !songs.isEmpty else { return }
+        guard tries < 4 else { note("the set wouldn't start"); return }
+        tries += 1; note("asking for the set again, try \(tries)"); begin(fromHere)
     }
     /// Drops the current set and picks a different one.
     func nextSet(opening: Bool = false) {
         guard active, !speaking || opening else { return }
-        ending?.cancel(); expectedEnd = nil; speaking = true
+        ending?.cancel(); stuck?.cancel(); expectedEnd = nil; speaking = true
         talk = Task {
             if opening { await ready() }
+            var set = upcoming ?? plan(opening), waits = 0
+            // Home may still be loading, so one empty answer doesn't end the show.
+            while set == nil, !opening, waits < 20, !Task.isCancelled, active { waits += 1; try? await Task.sleep(nanoseconds: 1_000_000_000); set = plan(false) }
             guard !Task.isCancelled, active else { return }
-            guard let set = upcoming ?? plan(opening) else { stop(); if opening { failed() }; return }
+            guard let set else { note("nothing left to play, DJ off"); stop(); failed(); return }
             upcoming = nil
             await prepare(set.line, true)          // whatever is playing carries on until the line is ready
             guard !Task.isCancelled, active else { return }
             pause()
             await say(set.line)
             guard !Task.isCancelled, active else { return }
-            songs = set.songs; sawSet = false; current = nil; reached = 0; setTitle = set.title
+            songs = set.songs; sawSet = false; current = nil; reached = 0; tries = 0; strangers = 0; lastSeen = nil; warmed = false; setTitle = set.title
             speaking = false; started(set); begin(set.songs)
-            // Get the next introduction ready quietly while this set plays.
-            upcoming = plan(false)
-            if let next = upcoming?.line { warm = Task { await prepare(next, false) } }
+            warmUp()
         }
     }
+    /// Gets the next introduction ready quietly while this set plays.
+    private func warmUp() {
+        guard !warmed else { return }
+        warmed = true; upcoming = plan(false)
+        if let next = upcoming?.line { warm = Task { await prepare(next, false) } }
+    }
 
+    /// The song of this set that `t` is. Spotify sometimes plays another release of it, with another address.
+    private func find(_ t: Track) -> Track? {
+        songs.first { $0.uri == t.uri } ?? songs.first { Crate.plain($0.title) == Crate.plain(t.title) && Programme.lead($0) == Programme.lead(t) }
+    }
     /// Called with every player update. Moves on when the last song of the set is about to end.
     func observe(_ now: NowPlaying?) {
         guard active, !speaking, let now else { return }
-        guard songs.contains(where: { $0.uri == now.track.uri || (Crate.plain($0.title) == Crate.plain(now.track.title) && Programme.lead($0) == Programme.lead(now.track)) }) else {
+        let before = lastSeen; lastSeen = now
+        // True if the song before this one had simply run out, rather than been replaced by someone.
+        let ranOut = before.map { b in !b.paused && b.track.uri != now.track.uri && abs(Double(b.track.durationMs - b.position(at: Date())) / 1000) < min(2.5, Double(b.track.durationMs) / 4000) } ?? false
+        guard let song = find(now.track) else {
             if guests.contains(now.track.uri) { return }       // a song the listener queued; the set carries on after it
-            // Before the set starts this is just the old song. Afterwards, either the set ran out or something else was chosen elsewhere.
-            if sawSet { if current == songs.last?.uri { nextSet() } else { stop() } }
-            return
+            guard sawSet else { return }                       // before the set starts this is just the old song
+            if current == songs.last?.uri { nextSet(); return }
+            // Spotify moved on to it by itself, so it was queued on another device or is a swapped release. The set carries on after it.
+            if ranOut, strangers == 0 { strangers += 1; ending?.cancel(); expectedEnd = nil; return }
+            if ranOut { nextSet(); return }
+            if before?.track.uri == now.track.uri, strangers > 0 { return }
+            note("something else was played, DJ off"); stop(); return
         }
-        sawSet = true
+        sawSet = true; strangers = 0; stuck?.cancel()
         // Skipped past the end, with the media keys for example: Spotify goes back to the first song, or to the start of the last, and waits there.
-        let atFirst = now.track.uri == songs.first?.uri, pastEnd = now.paused && now.positionMs < 1000
-            && (atFirst && current != nil && current != songs.first?.uri || current == songs.last?.uri && now.track.uri == current && reached > 3000 && expectedEnd == nil)
+        let atFirst = song.uri == songs.first?.uri, pastEnd = now.paused && now.positionMs < 1000
+            && (atFirst && current != nil && current != songs.first?.uri || current == songs.last?.uri && song.uri == current && reached > 3000 && expectedEnd == nil)
         if pastEnd {
             ending?.cancel()
             ending = Task { try? await Task.sleep(nanoseconds: 1_000_000_000); if !Task.isCancelled { nextSet() } }
             return
         }
-        reached = now.positionMs
-        let isLast = songs.last.map { $0.uri == now.track.uri || $0.title == now.track.title } ?? false
-        current = isLast ? songs.last?.uri : now.track.uri
+        let moved = song.uri != current
+        reached = now.positionMs; current = song.uri
+        if !now.paused { warmUp() }
         ending?.cancel()
-        guard isLast else { expectedEnd = nil; return }
+        // Spotify loaded the next song of the set but didn't start it. A pause by the listener comes later in a song.
+        if now.paused, moved, now.positionMs < 1000, before?.paused == false {
+            stuck = Task { try? await Task.sleep(nanoseconds: 1_500_000_000); if !Task.isCancelled, active, !speaking { note("the next song didn't start"); nudge(fromHere) } }
+        }
+        guard song.uri == songs.last?.uri else { expectedEnd = nil; return }
         if now.paused {
             if let e = expectedEnd, now.positionMs < 1000, abs(e.timeIntervalSinceNow) < 4 { nextSet() }
             expectedEnd = nil; return
@@ -94,8 +143,6 @@ import SwiftUI
             if !Task.isCancelled { nextSet() }
         }
     }
-
-
 }
 
 /// A natural voice that runs on this Mac: a bundled model and a small program that opens, writes one line of speech and closes.
@@ -373,13 +420,14 @@ struct PlaySnapshot { let uri: String, title: String, paused: Bool, positionMs: 
     var patience = 5.0                          // seconds before asking again for a song that hasn't come
     static let step = 0.4, steady = 3.0, limit = 20.0
 
-    func run(set: [Track], old: String?) async {
+    /// False if the song never played.
+    @discardableResult func run(set: [Track], old: String?) async -> Bool {
         var moving = 0.0, last: PlaySnapshot?, presses = 0, sincePress = 9.0, resent = false, t = 0.0
         while t < Self.limit {
             try? await Task.sleep(nanoseconds: UInt64(Self.step * 1e9)); t += Self.step; sincePress += Self.step
-            guard !Task.isCancelled, wanted() else { note("stopped watching"); return }
+            guard !Task.isCancelled, wanted() else { note("stopped watching"); return true }
             let s = await look()
-            guard !Task.isCancelled, wanted() else { note("stopped watching"); return }
+            guard !Task.isCancelled, wanted() else { note("stopped watching"); return true }
             defer { last = s }
             // Songs can be swapped for another release of the same one, so anything other than the old song counts too.
             guard let s, set.contains(where: { $0.uri == s.uri || $0.title == s.title }) || s.uri != old else {
@@ -389,7 +437,7 @@ struct PlaySnapshot { let uri: String, title: String, paused: Bool, positionMs: 
             }
             if !s.paused, let last, last.uri == s.uri, s.positionMs > last.positionMs {
                 moving += Self.step
-                if moving >= Self.steady { note("playing steadily after \(presses) presses"); return }
+                if moving >= Self.steady { note("playing steadily after \(presses) presses"); return true }
                 continue
             }
             moving = 0
@@ -399,7 +447,7 @@ struct PlaySnapshot { let uri: String, title: String, paused: Bool, positionMs: 
             // Every other time, do exactly what the play button does.
             if s.paused, presses % 2 == 0 { toggle() } else { resume() }
         }
-        note("gave up after \(presses) presses")
+        note("gave up after \(presses) presses"); return false
     }
 }
 
