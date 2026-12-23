@@ -138,6 +138,8 @@ extension Track {
         Task { if let l = await Evenness.correction(u) { levels[uri] = l; if player === p { p.apply(audio, level: l) } } }
     }
 
+    /// Up to 500 songs around the current one, to pick up from later.
+    var around: [String] { let i = order.indices.contains(at) ? order[at] : 0; return list[max(0, i - 250)..<min(list.count, i + 250)].map(\.uri) }
     var upNext: [Track] { active ? order.dropFirst(at + 1).prefix(50).map { list[$0] } : [] }
 
     func play(_ t: Track, from tracks: [Track], shuffled: Bool? = nil) {
@@ -185,6 +187,7 @@ extension Track {
     func setVolume(_ v: Double) { volume = v; player?.volume = v * gain }
     func setGain(_ g: Double) { gain = g; player?.volume = volume * g }
     func toggleShuffle() { let current = order[at]; shuffle.toggle(); arrange(first: current); report() }
+    func setRepeat(_ m: Int) { repeatMode = m; report() }
     func cycleRepeat() { repeatMode = (repeatMode + 1) % 3; report() }
     func stop() {
         guard active else { return }

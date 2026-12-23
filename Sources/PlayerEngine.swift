@@ -14,6 +14,9 @@ import WebKit
     private var volume: Double
     private var activity: NSObjectProtocol?
     private var crashes = 0
+    private var refused = false          // Spotify turned the sign-in down, so it isn't the connection
+    private(set) var readyAt = Date.distantPast
+    private var page = 0, tries = 0, watch: Task<Void, Never>?      // which copy of the page is current, and how often it was reloaded in vain
 
     init(auth: SpotifyAuth, volume: Double) {
         self.auth = auth; self.volume = volume
@@ -36,7 +39,26 @@ import WebKit
         load()
     }
 
+    /// Starts Spotify's player afresh. After a long sleep Spotify forgets it, often without a word.
+    func reconnect() { tries = 0; reload() }
+    private func reload() {
+        deviceID = nil; keepAwake(false); onReady?(false); onState?(nil)
+        load()
+    }
+    /// Reloads unless the player has come up by then. Waits longer each time, so being offline costs nothing.
+    private func reload(after seconds: Double) {
+        watch?.cancel()
+        watch = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(seconds * 1e9))
+            guard !Task.isCancelled, let self, deviceID == nil else { return }
+            if let s = await snapshot(), !s.paused { reload(after: seconds); return }      // still playing what it had loaded
+            guard !Task.isCancelled, deviceID == nil else { return }
+            tries += 1; reload()
+        }
+    }
+
     func stop() {
+        watch?.cancel()
         js("p&&p.disconnect()")
         web?.configuration.userContentController.removeAllScriptMessageHandlers()
         web?.navigationDelegate = nil
@@ -65,10 +87,11 @@ import WebKit
     private func js(_ s: String) { web?.evaluateJavaScript(s + ";0", completionHandler: nil) }
 
     private func load() {
+        page += 1; refused = false; reload(after: min(120, 20 * pow(2, Double(tries))))
         web?.loadHTMLString("""
         <!doctype html><meta charset="utf-8"><script>
         let p, waiting=[];
-        const send=(t,d)=>webkit.messageHandlers.lowkey.postMessage({t,d:d===undefined?null:d});
+        const send=(t,d)=>webkit.messageHandlers.lowkey.postMessage({t,g:\(page),d:d===undefined?null:d});
         const giveToken=t=>{const w=waiting;waiting=[];w.forEach(f=>f(t))};
         window.onSpotifyWebPlaybackSDKReady=()=>{
           p=new Spotify.Player({name:'Lowkey',volume:\(volume),enableMediaSession:true,
@@ -86,14 +109,14 @@ import WebKit
               art:a.length?a[0].url:'',dur:s.duration,pos:s.position,paused:s.paused,
               shuffle:!!s.shuffle,repeat:s.repeat_mode||0});
           });
-          p.connect().then(ok=>{if(!ok)send('initialization_error','could not connect')});
+          p.connect().then(ok=>{if(!ok)send('offline')});
         };
         </script><script src="https://sdk.scdn.co/spotify-player.js" onerror="send('offline')"></script>
         """, baseURL: URL(string: "https://lowkey.localhost/"))
     }
 
     fileprivate func receive(_ m: WKScriptMessage) {
-        guard m.frameInfo.isMainFrame, let b = m.body as? [String: Any], let type = b["t"] as? String else { return }
+        guard m.frameInfo.isMainFrame, let b = m.body as? [String: Any], let type = b["t"] as? String, (b["g"] as? NSNumber)?.intValue == page else { return }
         let text = b["d"] as? String ?? ""
         switch type {
         case "token":
@@ -101,16 +124,19 @@ import WebKit
                 do {
                     let t = try await auth.accessToken()
                     _ = try? await web?.callAsyncJavaScript("giveToken(t)", arguments: ["t": t], contentWorld: .page)
-                } catch { onError?(error.localizedDescription) }
+                } catch is URLError { reload(after: 10) }          // no connection yet, as when the Mac has just woken
+                catch { onError?(error.localizedDescription) }
             }
-        case "ready": crashes = 0; deviceID = text; onReady?(true)
-        case "not_ready": deviceID = nil; onReady?(false)
+        case "ready": crashes = 0; tries = 0; refused = false; watch?.cancel(); deviceID = text; readyAt = Date(); onReady?(true)
+        case "not_ready": deviceID = nil; onReady?(false); reload(after: 15)       // it often comes back by itself
         case "state": state(b["d"] as? [String: Any])
+        case "offline" where refused: break
         case "offline":
-            onError?("Can't reach Spotify. Retrying shortly.")
-            DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in self?.load() }
-        case "account_error": onError?("Spotify Premium is required to play music in Lowkey.")
-        case "authentication_error": onError?("Spotify didn't accept the sign-in for playback. Try signing out and in again.")
+            if tries == 3 { onError?("Can't reach Spotify. Lowkey keeps trying.") }        // not the first time: Wi-Fi takes a moment after sleep
+            reload(after: min(60, 5 * pow(2, Double(tries))))
+        case "account_error": watch?.cancel(); onError?("Spotify Premium is required to play music in Lowkey.")
+        case "authentication_error" where tries < 2 && deviceID == nil: refused = true; reload(after: 5)
+        case "authentication_error": refused = true; watch?.cancel(); onError?("Spotify didn't accept the sign-in for playback. Try signing out and in again.")
         case "playback_error" where text.contains("no list was loaded"): break      // nothing has been played yet, so nothing went wrong
         case "playback_error": onError?("Spotify couldn't play that track. \(text)")
         case "initialization_error": onError?("The Spotify player couldn't start. \(text)")
@@ -153,7 +179,7 @@ import WebKit
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         deviceID = nil; onReady?(false); onState?(nil); keepAwake(false)
         crashes += 1
-        if crashes <= 3 { load() } else { onError?("The player keeps stopping. Quit and reopen Lowkey.") }
+        if crashes <= 3 { load() } else { watch?.cancel(); onError?("The player keeps stopping. Quit and reopen Lowkey.") }
     }
 }
 

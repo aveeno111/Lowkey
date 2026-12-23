@@ -38,7 +38,7 @@ enum Screen: Hashable { case home, search, liked, playlists, albums, charts, rad
 /// Kept apart from AppModel so dragging the slider redraws only the slider.
 @MainActor final class VolumeState: ObservableObject { @Published var value = Prefs.volume }
 
-struct AppError: LocalizedError { let message: String; var errorDescription: String? { message } }
+struct AppError: LocalizedError { let message: String; var lostPlayer = false; var errorDescription: String? { message } }
 
 enum Prefs {
     /// Dark unless chosen otherwise.

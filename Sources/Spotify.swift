@@ -380,14 +380,14 @@ struct KeychainTokenStore: TokenStore {
             .min { s.seconds > 0 && abs($0.durationMs - s.seconds * 1000) < abs($1.durationMs - s.seconds * 1000) }        // unknown length: Spotify's first
     }
 
-    func play(contextURI: String, trackURI: String?, device: String) async throws {
-        var body: [String: Any] = ["context_uri": contextURI]
+    func play(contextURI: String, trackURI: String?, positionMs: Int = 0, device: String) async throws {
+        var body: [String: Any] = ["context_uri": contextURI, "position_ms": positionMs]
         if let trackURI { body["offset"] = ["uri": trackURI] }
         try await send("PUT", "/me/player/play", [("device_id", device)], body: body, purpose: .player)
     }
 
-    func play(uris: [String], device: String) async throws {
-        try await send("PUT", "/me/player/play", [("device_id", device)], body: ["uris": uris], purpose: .player)
+    func play(uris: [String], from index: Int = 0, positionMs: Int = 0, device: String) async throws {
+        try await send("PUT", "/me/player/play", [("device_id", device)], body: ["uris": uris, "offset": ["position": index], "position_ms": positionMs], purpose: .player)
     }
 
     // MARK: for Lowkey's own mixes
@@ -580,7 +580,7 @@ struct KeychainTokenStore: TokenStore {
         case (403, _):
             return AppError(message: "Spotify refused this. It needs a Premium account, and your account must be on the Spotify app's user list.")
         case (404, .player):
-            return AppError(message: "The player isn't ready yet. Try again in a moment.")
+            return AppError(message: "Spotify lost track of the player. Try again in a moment.", lostPlayer: true)
         case (404, .playlist):
             return AppError(message: "Spotify doesn't make this playlist available to other apps.")
         case (429, _):

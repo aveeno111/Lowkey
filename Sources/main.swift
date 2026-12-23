@@ -38,6 +38,7 @@ import SwiftUI
         let w = window; window = nil
         DispatchQueue.main.async { w?.contentView = nil }
     }
+    func applicationWillTerminate(_ n: Notification) { model.remember() }
     func applicationShouldTerminateAfterLastWindowClosed(_ a: NSApplication) -> Bool { false }
     func applicationShouldHandleReopen(_ a: NSApplication, hasVisibleWindows f: Bool) -> Bool {
         if window?.isVisible != true { showWindow() }       // the player's own invisible window doesn't count

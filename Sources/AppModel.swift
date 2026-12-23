@@ -62,7 +62,7 @@ import Foundation
     private let speaker = Speaker()
     let eleven: ElevenLabs
     /// Local songs play even while Spotify's player is starting or offline.
-    var canControl: Bool { playerReady || localPlayer.active || radio.active }
+    var canControl: Bool { playerReady || resting != nil || localPlayer.active || radio.active }
     private var userID = "", owners: [String: (owner: String, shared: Bool)] = [:]
     private var noticeEnds: Task<Void, Never>?
     private var checked = Set<String>()           // songs whose heart is known
@@ -72,6 +72,11 @@ import Foundation
     private var loadTask: Task<Void, Never>?
     private var loadingMore = false
     private var starting: Task<Void, Never>?
+    /// Set while the player only shows where you left off.
+    @Published private(set) var resting: Place?
+    private var place: Place?, source: Place.Source?
+    private var turn = 0, picking = false, asleep = false, asleepSince = Date.distantPast
+    private var saver: Task<Void, Never>?, checkup: Task<Void, Never>?
 
     init(demo: Bool = false) {
         self.demo = demo
@@ -89,7 +94,7 @@ import Foundation
         localPlayer.onError = { [weak self] in self?.error = $0 }
         localPlayer.onState = { [weak self] in
             guard let self else { return }
-            now = $0; queue = localPlayer.upNext; discord.update($0); fader.update($0)
+            resting = nil; now = $0; queue = localPlayer.upNext; discord.update($0); fader.update($0); remember()
         }
         radio.onError = { [weak self] in self?.error = $0 }
         radio.onState = { [weak self] in self?.showRadio() }
@@ -107,9 +112,8 @@ import Foundation
         host.begin = { [weak self] list in
             guard let self else { return }
             if demo { now = NowPlaying(track: list[0], paused: false, positionMs: 0, stamp: Date(), shuffle: false, repeatMode: 0); return }
-            guard let device = engine?.deviceID else { error = "Spotify's player isn't ready, so the DJ stopped."; stopHost(); return }
             let old = now?.track.uri
-            playingCollection = nil; engine?.activate(); playList(list.map(\.uri), device: device); StartLog.add("set handed to Spotify"); makeSureItPlays(list, old: old, device: device)
+            playingCollection = nil; engine?.activate(); playList(list.map(\.uri)); StartLog.add("set handed to Spotify"); makeSureItPlays(list, old: old)
         }
         charts.lookUp = { [weak self] in try await self?.api.find($0) }
         charts.found = { [weak self] in self?.checkHearts($0) }
@@ -118,6 +122,9 @@ import Foundation
         discord.onStatus = { [weak self] s in Task { @MainActor in self?.discordStatus = s } }
         if demo { loadDemo(); return }
         discord.configure(clientID: Prefs.discordClientID)
+        let power = NSWorkspace.shared.notificationCenter
+        power.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.slept() } }
+        power.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.woke() } }
         if auth.hasSession { signedIn = true; start() }
     }
 
@@ -134,7 +141,7 @@ import Foundation
     }
 
     func signOut() {
-        stopHost(); quiet(); checked = []
+        stopHost(); quiet(); checked = []; turn += 1; picking = false; saver?.cancel(); checkup?.cancel(); resting = nil; place = nil; source = nil; if !demo { Place.forget() }
         loadTask?.cancel(); engine?.stop(); engine = nil; discord.update(nil); auth.signOut()
         signedIn = false; busy = false; playerReady = false; now = nil; userName = ""; userPicture = nil; userID = ""; owners = [:]; notice = nil; naming = nil
         playlists = []; albums = []; tracks = []; results = .init(); savedURIs = []; queue = []; queueOpen = false; recents = []; if !demo { Prefs.recents = [] }; playingCollection = nil
@@ -154,6 +161,11 @@ import Foundation
         e.onError = { [weak self] in self?.error = $0 }
         e.onState = { [weak self] in self?.stateChanged($0) }
         engine = e
+        if resting == nil, now == nil, let p = Place.load() { place = p; rest(p); checkHearts([p.track]) }
+        saver?.cancel()
+        saver = Task { [weak self] in
+            while !Task.isCancelled { try? await Task.sleep(nanoseconds: 15_000_000_000); if self?.now?.paused == false { self?.remember() } }
+        }
         perform { [self] in let me = try await api.profile(); userID = me.id; userName = me.name; userPicture = me.picture; if picks != nil { fillCrate() } }
         loadLibrary()
         loadScreen()
@@ -167,6 +179,7 @@ import Foundation
     private func report(_ e: Error) {
         if (e as? URLError)?.code == .cancelled { return }
         error = e.localizedDescription
+        if (e as? AppError)?.lostPlayer == true { engine?.reconnect() }       // ready for the next try
         if signedIn && !auth.hasSession { signOut(); error = e.localizedDescription }
     }
 
@@ -371,7 +384,7 @@ import Foundation
             if let fresh = try? await api.playlists(), fresh.contains(where: { $0.item.uri == c.uri }) { keep(fresh) }
         }
     }
-    func canQueue(_ t: Track) -> Bool { t.isLocal ? localPlayer.active : (now != nil && now?.track.isRadio != true && !localPlayer.active && playerReady) }
+    func canQueue(_ t: Track) -> Bool { t.isLocal ? localPlayer.active : (now != nil && resting == nil && now?.track.isRadio != true && !localPlayer.active && playerReady) }
     func addToQueue(_ t: Track) {
         guard canQueue(t) else { return }
         if t.isLocal { localPlayer.enqueue(t); tell("Added to queue"); return }
@@ -422,7 +435,6 @@ import Foundation
 
     // MARK: host
     func startHost() {
-        guard demo || engine?.deviceID != nil else { error = "The player is still starting. Try again in a moment."; return }
         quiet(); engine?.activate(); playingCollection = nil
         if !demo, let n = now, n.repeatMode != 0, let d = engine?.deviceID { perform { [self] in try await api.setRepeat(0, device: d) } }
         programme.reset(); host.start()
@@ -448,10 +460,10 @@ import Foundation
         }
     }
     func stopHost() { host.stop(); speaker.hush(); starting?.cancel() }
-    private func makeSureItPlays(_ list: [Track], old: String?, device: String, patience: Double = 5) {
+    private func makeSureItPlays(_ list: [Track], old: String?, patience: Double = 5) {
         starting?.cancel()
         var watch = StartWatch(look: { [weak self] in await self?.engine?.snapshot() }, resume: { [weak self] in self?.engine?.resume() }, toggle: { [weak self] in self?.engine?.toggle() },
-                               resend: { [weak self] in self?.playList(list.map(\.uri), device: device) },
+                               resend: { [weak self] in self?.playList(list.map(\.uri)) },
                                wanted: { [weak self] in self.map { $0.host.active && !$0.host.speaking } ?? false }, note: StartLog.add)
         watch.patience = patience
         starting = Task { await watch.run(set: list, old: old) }
@@ -477,16 +489,15 @@ import Foundation
         if track.isLocal { startLocal(track, from: list); return }
         stopHost()
         if demo { quiet(); now = NowPlaying(track: track, paused: false, positionMs: 0, stamp: Date(), shuffle: false, repeatMode: 0); return }
-        guard let device = engine?.deviceID else { error = "The player is still starting. Try again in a moment."; return }
         engine?.activate()
         if case .collection(let c) = screen { noteRecent(c) } else { playingCollection = nil }
         if case .collection(let c) = screen, c.kind != .mix {
-            quiet()
-            perform { [self] in try await api.play(contextURI: c.uri, trackURI: track.uri, device: device) }
+            quiet(); source = .context(c.uri)
+            onDevice { [self] in try await api.play(contextURI: c.uri, trackURI: track.uri, device: $0) }
         } else {
             let i = list.firstIndex(of: track) ?? 0
             let uris = list[i...].prefix(100).map(\.uri)
-            playList(Array(uris), device: device)
+            playList(Array(uris))
         }
     }
     // MARK: radio
@@ -503,8 +514,8 @@ import Foundation
         guard let s = radio.station else { return }
         let t = Track(uri: s.uri, title: radio.song?.title ?? s.name, artist: radio.on && !radio.connected ? "Connecting" : radio.song.map { "\($0.artist) · \(s.name)" } ?? radio.note ?? s.detail(),
                       album: s.name, durationMs: 0, artworkURL: radioSong?.artworkURL ?? s.logo)
-        now = NowPlaying(track: t, paused: !radio.on, positionMs: 0, stamp: radio.started, shuffle: false, repeatMode: 0)
-        discord.update(now)
+        resting = nil; now = NowPlaying(track: t, paused: !radio.on, positionMs: 0, stamp: radio.started, shuffle: false, repeatMode: 0)
+        discord.update(now); remember()
     }
     /// Finds the song that's on, so it can be liked or added to a playlist. Waits a moment, because some stations flash through titles.
     private func match(_ song: RadioPlayer.Song?) {
@@ -519,8 +530,7 @@ import Foundation
     /// One song by itself, whatever page is open.
     func playAlone(_ t: Track) {
         stopHost()
-        guard let device = engine?.deviceID else { error = "The player is still starting. Try again in a moment."; return }
-        engine?.activate(); playingCollection = nil; playList([t.uri], device: device)
+        engine?.activate(); playingCollection = nil; playList([t.uri])
     }
     /// Plays the chart from one of its places, once its next songs are found on Spotify.
     func playChart(_ i: Int, shuffled: Bool = false, in store: ChartStore? = nil) {
@@ -536,10 +546,10 @@ import Foundation
         }
     }
     /// Plays exactly this order. Shuffled lists arrive already shuffled.
-    private func playList(_ uris: [String], device: String) {
-        quiet()
-        perform { [self] in
-            if now?.shuffle == true { try await api.setShuffle(false, device: device) }
+    private func playList(_ uris: [String]) {
+        quiet(); source = .list(uris)
+        onDevice { [self] device in
+            if now?.shuffle == true, resting == nil { try await api.setShuffle(false, device: device) }
             try await api.play(uris: uris, device: device)
         }
     }
@@ -547,17 +557,16 @@ import Foundation
     func play(_ c: Collection, shuffled: Bool = false) {
         stopHost(); noteRecent(c)
         if demo { if let t = shuffled ? tracks.randomElement() : tracks.first { play(t, from: tracks); playingCollection = c }; return }
-        guard let device = engine?.deviceID else { error = "The player is still starting. Try again in a moment."; return }
         engine?.activate()
         if c.kind == .mix {
             let uris = (shuffled ? mixTracks(c).shuffled() : mixTracks(c)).map(\.uri)
             guard !uris.isEmpty else { return }
-            playList(uris, device: device)
+            playList(uris)
             return
         }
-        quiet()
-        perform { [self] in
-            if shuffled || now?.shuffle == true { try await api.setShuffle(shuffled, device: device) }
+        quiet(); source = .context(c.uri)
+        onDevice { [self] device in
+            if shuffled || (now?.shuffle == true && resting == nil) { try await api.setShuffle(shuffled, device: device) }
             try await api.play(contextURI: c.uri, trackURI: nil, device: device)
         }
     }
@@ -574,7 +583,7 @@ import Foundation
     }
     func refreshQueue() {
         if localPlayer.active { queue = localPlayer.upNext; return }
-        if radio.active { queue = []; return }
+        if radio.active || resting != nil { queue = []; return }
         guard !demo, queueOpen, now != nil else { return }
         perform { [self] in queue = try await api.queue() }
     }
@@ -584,10 +593,13 @@ import Foundation
         if localPlayer.active { localPlayer.toggle(); return }
         if radio.active { radio.toggle(); return }
         if demo { now?.positionMs = now?.position(at: Date()) ?? 0; now?.stamp = Date(); now?.paused.toggle(); return }
+        if resting != nil { pickUp(); return }
+        let starts = now?.paused != false
         engine?.toggle()
+        if starts { makeSureItResumes() }
     }
     func next() {
-        if localPlayer.active { localPlayer.next() } else if radio.active { stepRadio(1) } else if host.active { skipInSet() } else { engine?.next() }
+        if resting != nil { pickUp(1) } else if localPlayer.active { localPlayer.next() } else if radio.active { stepRadio(1) } else if host.active { skipInSet() } else { engine?.next() }
     }
     /// Skipping while the DJ is on. Spotify sometimes stops instead of moving on, so this makes sure the next song really plays.
     private func skipInSet() {
@@ -597,23 +609,26 @@ import Foundation
         }
         starting?.cancel()
         let left = host.remaining
-        guard !host.onLastSong, !left.isEmpty, let device = engine?.deviceID else { StartLog.add("skipped the last song, new set"); host.nextSet(); return }
+        guard !host.onLastSong, !left.isEmpty, engine?.deviceID != nil else { StartLog.add("skipped the last song, new set"); host.nextSet(); return }
         StartLog.add("skipped, \(left.count) left")
         engine?.activate(); engine?.next()
-        makeSureItPlays(left, old: now?.track.uri, device: device, patience: 1.5)
+        makeSureItPlays(left, old: now?.track.uri, patience: 1.5)
     }
-    func previous() { if localPlayer.active { localPlayer.previous() } else if radio.active { stepRadio(-1) } else { engine?.previous() } }
+    func previous() { if resting != nil { pickUp(-1) } else if localPlayer.active { localPlayer.previous() } else if radio.active { stepRadio(-1) } else { engine?.previous() } }
     private func stepRadio(_ by: Int) { radio.step(by); if let s = radio.station { stations.played(s) } }
     func seek(toMs ms: Int) {
         guard now?.track.isRadio != true else { return }
         if localPlayer.active { localPlayer.seek(ms); return }
-        now?.positionMs = ms; now?.stamp = Date(); fader.update(now); engine?.seek(ms)
+        now?.positionMs = ms; now?.stamp = Date()
+        if resting != nil { resting?.positionMs = ms; return }
+        fader.update(now); engine?.seek(ms)
     }
     func setVolume(_ v: Double) { volume.value = v; Prefs.volume = v; engine?.setVolume(v * fader.gain); localPlayer.setVolume(v); radio.setVolume(v) }
     func toggleShuffle() {
         guard now?.track.isRadio != true else { return }
         if localPlayer.active { localPlayer.toggleShuffle(); return }
         if demo { now?.shuffle.toggle(); return }
+        if resting != nil { now?.shuffle.toggle(); resting?.shuffle.toggle(); return }
         guard let n = now, let d = engine?.deviceID else { return }
         perform { [self] in try await api.setShuffle(!n.shuffle, device: d) }
     }
@@ -621,6 +636,7 @@ import Foundation
         guard now?.track.isRadio != true else { return }
         if localPlayer.active { localPlayer.cycleRepeat(); return }
         if demo { now?.repeatMode = ((now?.repeatMode ?? 0) + 1) % 3; return }
+        if let p = resting { resting?.repeatMode = (p.repeatMode + 1) % 3; now?.repeatMode = (p.repeatMode + 1) % 3; return }
         guard let n = now, let d = engine?.deviceID else { return }
         perform { [self] in try await api.setRepeat((n.repeatMode + 1) % 3, device: d) }
     }
@@ -640,16 +656,141 @@ import Foundation
             guard let n, !n.paused, Date().timeIntervalSince(max(localPlayer.started, radio.started)) > 4 else { return }
             quiet()
         }
-        let changed = n?.track.uri != now?.track.uri
-        now = n; fader.update(n)
+        guard let n else {              // nothing is loaded in Spotify's player any more
+            if resting == nil, now != nil { remember(); if let place { rest(place) } else { now = nil; fader.update(nil); discord.update(nil) } }
+            return
+        }
+        let changed = n.track.uri != now?.track.uri || resting != nil
+        resting = nil; now = n; fader.update(n); remember()
         if !host.speaking { discord.update(n) }
         host.observe(n)
         if changed { refreshQueue() }
-        if changed, let uri = n?.track.uri {
+        if changed {
+            let uri = n.track.uri
             perform { [self] in
                 checked.insert(uri)
                 if try await api.saved(among: [uri]).contains(uri) { savedURIs.insert(uri) } else { savedURIs.remove(uri) }
             }
+        }
+    }
+
+    // MARK: picking up where you left off
+    /// Saves the song and how far in it is. Also called now and then while something plays, in case Lowkey is stopped without warning.
+    func remember() {
+        guard !demo, signedIn, !asleep, resting == nil, let n = now else { return }
+        let from: Place.Source
+        if n.track.isRadio { guard let s = radio.station else { return }; from = .station(s) }
+        else if n.track.isLocal { guard localPlayer.active else { return }; from = .local(localPlayer.around) }
+        else { from = source ?? .list([n.track.uri]) }
+        let p = Place(source: from, track: n.track, positionMs: n.track.isRadio ? 0 : n.position(at: Date()), shuffle: n.shuffle, repeatMode: n.repeatMode, collection: playingCollection)
+        if p != place { place = p; p.save() }
+    }
+    /// Shows the place paused in the player. Nothing is loaded until play is pressed.
+    private func rest(_ p: Place) {
+        resting = p; source = p.source; playingCollection = p.collection; queue = []
+        now = NowPlaying(track: p.track, paused: true, positionMs: Place.start(p.positionMs, of: p.track.durationMs), stamp: Date(), shuffle: p.shuffle, repeatMode: p.repeatMode)
+        resting?.positionMs = now?.positionMs ?? 0
+        fader.update(nil); discord.update(nil); host.observe(now)
+    }
+    /// Plays on from the place. `step` 1 moves to the song after it, -1 to its beginning.
+    private func pickUp(_ step: Int = 0) {
+        guard let p = resting, !picking else { return }
+        let ms = step == 0 ? p.positionMs : 0
+        switch p.source {
+        case .station(let s): play(s, from: [s])
+        case .local(let uris):
+            let have = Dictionary(local.tracks.map { ($0.uri, $0) }, uniquingKeysWith: { a, _ in a })
+            var list = uris.compactMap { have[$0] }
+            if !list.contains(where: { $0.uri == p.track.uri }) { list = [p.track] }
+            let i = list.firstIndex { $0.uri == p.track.uri } ?? 0, t = step > 0 && i + 1 < list.count ? list[i + 1] : list[i]
+            startLocal(t, from: list, shuffled: p.shuffle)
+            if ms > 0 { localPlayer.seek(ms) }
+            if p.repeatMode != 0 { localPlayer.setRepeat(p.repeatMode) }
+        case .context, .list:
+            picking = true; engine?.activate()
+            onDevice { [self] device in
+                switch p.source {
+                case .context(let c):
+                    do { try await api.play(contextURI: c, trackURI: p.track.uri, positionMs: ms, device: device) }
+                    catch let e as AppError where !e.lostPlayer { try await api.play(uris: [p.track.uri], positionMs: ms, device: device) }       // no longer in that playlist
+                case .list(let uris):
+                    if let i = uris.firstIndex(of: p.track.uri) { try await api.play(uris: uris, from: min(uris.count - 1, i + max(0, step)), positionMs: ms, device: device) }
+                    else { try await api.play(uris: [p.track.uri], positionMs: ms, device: device) }
+                default: break
+                }
+                if p.shuffle { try? await api.setShuffle(true, device: device) }
+                if p.repeatMode != 0 { try? await api.setRepeat(p.repeatMode, device: device) }
+                let mine = turn
+                for _ in 0..<6 where turn == mine && (resting != nil || now?.paused != false) {        // Spotify sometimes loads a song without starting it
+                    try? await Task.sleep(nanoseconds: 700_000_000)
+                    if turn == mine, await engine?.snapshot()?.paused == true { engine?.resume() }
+                }
+                if step > 0, case .context = p.source, turn == mine { engine?.next() }
+            }
+        }
+    }
+
+    // MARK: keeping Spotify's player alive
+    /// Runs a command on the player. Waits for it to start, and starts it again if Spotify has lost it. A later command replaces one that is still waiting.
+    private func onDevice(_ work: @escaping @MainActor (String) async throws -> Void) {
+        turn += 1; checkup?.cancel()
+        let mine = turn
+        perform { [self] in
+            defer { if mine == turn { picking = false } }
+            for attempt in 0..<3 {
+                guard let device = await waitForPlayer(mine) else {
+                    if mine == turn, signedIn { throw AppError(message: "Can't reach Spotify's player right now. Check your connection, then try again.") }
+                    return
+                }
+                do { try await work(device); return }
+                catch let e as AppError where e.lostPlayer && attempt < 2 {
+                    guard mine == turn else { return }
+                    // A player that has only just connected may need another moment. An older one is gone.
+                    if attempt == 0, Date().timeIntervalSince(engine?.readyAt ?? .distantPast) > 10 { engine?.reconnect() }
+                    else { try? await Task.sleep(nanoseconds: 1_500_000_000) }
+                }
+            }
+        }
+    }
+    private func waitForPlayer(_ mine: Int) async -> String? {
+        let from = Date(); var told = false
+        while mine == turn, signedIn, Date().timeIntervalSince(from) < 30 {
+            if let d = engine?.deviceID { return d }
+            if !told, Date().timeIntervalSince(from) > 1 { told = true; tell("Connecting to Spotify") }
+            try? await Task.sleep(nanoseconds: 150_000_000)
+        }
+        return nil
+    }
+    /// If play does nothing, the player has died quietly: start it again and carry on from the same place.
+    private func makeSureItResumes() {
+        checkup?.cancel()
+        checkup = Task {
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            guard !Task.isCancelled, resting == nil, now?.paused != false, !localPlayer.active, !radio.active else { return }
+            if let s = await engine?.snapshot(), !s.paused { return }
+            guard !Task.isCancelled else { return }
+            engine?.reconnect(); pickUp()
+        }
+    }
+    func slept() { remember(); asleep = true; asleepSince = Date() }
+    func woke() {
+        guard asleep else { return }
+        asleep = false
+        let away = Date().timeIntervalSince(asleepSince)
+        guard signedIn, engine != nil else { return }
+        // The clock ran on while the song stood still.
+        func freeze() { if let n = now, !n.paused, !n.track.isRadio, !n.track.isLocal { now?.positionMs = stood ?? n.positionMs; now?.stamp = Date() } }
+        let stood = place?.positionMs, asleepOn = now?.track.uri
+        freeze(); fader.update(now)
+        guard away > 60 else { return }
+        checkup?.cancel()
+        checkup = Task {
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            let a = await engine?.snapshot(); try? await Task.sleep(nanoseconds: 1_000_000_000); let b = await engine?.snapshot()
+            guard !Task.isCancelled else { return }
+            if let a, let b, !b.paused, b.positionMs != a.positionMs { return }        // playing on happily
+            if now?.track.uri == asleepOn { freeze() }
+            engine?.reconnect()
         }
     }
 

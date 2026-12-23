@@ -27,6 +27,8 @@ Select the folder button beside **Your library** to make a folder and choose wha
 
 The home page's mixes are put together by Lowkey from your top songs, favourite artists and liked songs. They refresh about twice a day. Spotify does not share its own recommendation playlists with other apps.
 
+Lowkey remembers the last song, how far in you were and what it was playing from. When you open it again, press play to carry on. This is kept on this Mac. If the player loses its connection, for example after a long sleep, Lowkey reconnects by itself.
+
 ## Charts
 **Charts** shows the 100 most played songs worldwide or in one of 68 countries, and popular songs by genre. The charts come from Deezer, because Spotify doesn't share its own with other apps. Each song is then looked up on your Spotify account and plays from there. Playing a chart lines up the next 30 songs. Songs that Spotify doesn't have are dimmed.
 
