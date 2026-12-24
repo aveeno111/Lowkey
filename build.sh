@@ -16,5 +16,7 @@ xcrun actool "$PWD/AppIcon.icon" --compile "$ICON" --app-icon AppIcon --platform
 cp "$ICON/Assets.car" "$ICON/AppIcon.icns" "$APP/Contents/Resources/"
 rm -rf "$ICON"
 if [ -d Voice ]; then mkdir -p "$APP/Contents/Resources/Voice"; rsync -a --delete Voice/ "$APP/Contents/Resources/Voice/"; fi
-codesign --force --sign - "$APP"
+# Set LOWKEY_SIGN to one of your own certificates to stay signed in to Spotify when you update. A certificate can hold
+# your name and email, so leave it unset for a copy you share.
+codesign --force --sign "${LOWKEY_SIGN:--}" "$APP"
 echo "Built $APP"

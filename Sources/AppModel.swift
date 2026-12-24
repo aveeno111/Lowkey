@@ -86,10 +86,10 @@ import Foundation
         audio = AudioPrefs(keep: !demo)
         charts = ChartStore(keep: !demo)
         crate = Crate(keep: !demo); programme = Programme(crate: crate)
-        localPlayer = LocalPlayer(volume: Prefs.volume, audio: audio)
-        stations = StationStore(keep: !demo); radio = RadioPlayer(volume: Prefs.volume)
+        localPlayer = LocalPlayer(volume: volume.gain, audio: audio)
+        stations = StationStore(keep: !demo); radio = RadioPlayer(volume: volume.gain)
         fader.seconds = { [weak self] in self?.audio.fade ?? 0 }
-        fader.apply = { [weak self] g in guard let self else { return }; engine?.setVolume(volume.value * g); localPlayer.setGain(g) }
+        fader.apply = { [weak self] g in guard let self else { return }; engine?.setVolume(volume.gain * g); localPlayer.setGain(g) }
         audio.changed = { [weak self] in guard let self else { return }; localPlayer.retune(); fader.update(now) }
         localPlayer.onError = { [weak self] in self?.error = $0 }
         localPlayer.onState = { [weak self] in
@@ -101,7 +101,11 @@ import Foundation
         radio.onSong = { [weak self] in self?.match($0) }
         programme.mixes = { [weak self] in self?.picks?.mixes ?? [] }
         host.ready = { [weak self] in await self?.waitForFinds() }
-        host.plan = { [weak self] in self?.programme.next(opening: $0) }
+        host.plan = { [weak self] opening in
+            guard let self, let set = programme.next(opening: opening, length: audio.talkEvery == 0 ? 15 : audio.talkEvery) else { return nil }
+            return audio.talkEvery == 0 ? DJSet(title: set.title, songs: set.songs, line: "") : set
+        }
+        audio.talkChanged = { [weak self] in self?.host.replan() }
         host.started = { [weak self] in self?.programme.started($0); self?.fillCrate() }
         host.failed = { [weak self] in self?.error = "Your DJ needs some listening history first. Try again once your mixes appear on Home." }
         host.note = { [weak self] in if self?.demo == false { StartLog.add($0) } }
@@ -158,7 +162,7 @@ import Foundation
     }
 
     private func start() {
-        let e = PlayerEngine(auth: auth, volume: volume.value)
+        let e = PlayerEngine(auth: auth, volume: volume.gain)
         e.onReady = { [weak self] in self?.playerReady = $0 }
         e.onError = { [weak self] in self?.error = $0 }
         e.onState = { [weak self] in self?.stateChanged($0) }
@@ -484,7 +488,7 @@ import Foundation
         starting = Task { if await !watch.run(set: list, old: old), !Task.isCancelled { host.retry() } }
     }
     func changeSet() { host.nextSet() }
-    private var hostVolume: Double { min(1, max(0.25, volume.value) * audio.hostLevel) }
+    private var hostVolume: Double { min(1, max(0.25, volume.gain) * audio.hostLevel) }
     func sampleVoice() async {
         guard !host.speaking else { return }
         await speaker.say("Hey, it's me. Get comfortable. I'll pick the songs, and tell you what's coming.", volume: hostVolume)
@@ -638,7 +642,7 @@ import Foundation
         if resting != nil { resting?.positionMs = ms; return }
         fader.update(now); engine?.seek(ms)
     }
-    func setVolume(_ v: Double) { volume.value = v; Prefs.volume = v; engine?.setVolume(v * fader.gain); localPlayer.setVolume(v); radio.setVolume(v) }
+    func setVolume(_ v: Double) { volume.value = v; Prefs.volume = v; let g = volume.gain; engine?.setVolume(g * fader.gain); localPlayer.setVolume(g); radio.setVolume(g) }
     func toggleShuffle() {
         guard now?.track.isRadio != true else { return }
         if localPlayer.active { localPlayer.toggleShuffle(); return }

@@ -167,11 +167,26 @@ struct DJSet { let title: String, songs: [Track], line: String }
     private func yours(_ ids: [String] = ["lately", "years", "dusted"]) -> [Track] {
         let all = mixes().filter { ids.contains($0.cover.id) }.flatMap(\.tracks)
         var seen = Set<String>(); let unique = all.filter { seen.insert($0.uri).inserted }
-        let left = unique.filter { !heard.contains($0.uri) }
-        return (left.count >= 5 ? left : unique).shuffled()
+        let free = unique.filter { !taken.contains($0.uri) }, left = free.filter { !heard.contains($0.uri) }
+        return (left.count >= 5 ? left : free).shuffled()
     }
 
-    func next(opening: Bool) -> DJSet? {
+    /// A set of about `length` songs. A long one runs through several shows, and only the first is introduced.
+    func next(opening: Bool, length: Int) -> DJSet? {
+        taken = []
+        guard let first = one(opening) else { return nil }
+        var songs = first.songs
+        while songs.count < length {
+            taken = Set(songs.map(\.uri)); met = Set(songs.map(Self.lead))
+            guard let more = one(false)?.songs.filter({ !taken.contains($0.uri) }), !more.isEmpty else { break }
+            songs += more.prefix(length - songs.count)
+        }
+        taken = []; met = []
+        guard songs.count > first.songs.count + 1 else { return DJSet(title: first.title, songs: songs, line: first.line) }
+        return DJSet(title: first.title, songs: songs, line: first.line + ["", " After that, I'll let the music run for a while.", " Then I'll leave you to it for a bit."].randomElement()!)
+    }
+    private var taken = Set<String>(), met = Set<String>()          // songs and artists already in the set being made
+    private func one(_ opening: Bool) -> DJSet? {
         if order.isEmpty { order = Show.allCases.shuffled(); if opening, let i = order.firstIndex(of: .door) { order.swapAt(0, i) } }
         for show in order { if let s = make(show, opening) { order.removeAll { $0 == show }; return s } }
         // The rest of this round can't be made, so start a new round before giving up on new artists.
@@ -180,7 +195,8 @@ struct DJSet { let title: String, songs: [Track], line: String }
     }
 
     func make(_ show: Show, _ opening: Bool = false) -> DJSet? {
-        let linked = crate.fresh.shuffled(), charting = crate.charting.shuffled(), mine = yours()
+        func new(_ f: [Find]) -> [Find] { f.filter { !taken.contains($0.track.uri) && !met.contains($0.artist.name) }.shuffled() }
+        let linked = new(crate.fresh), charting = new(crate.charting), mine = yours()
         let finds = linked.count >= 4 ? linked : linked + charting.filter { c in !linked.contains { $0.artist.id == c.artist.id } }       // charts help out when the rest runs low
         func set(_ songs: [Track], _ words: String) -> DJSet { DJSet(title: show.rawValue, songs: songs, line: Self.hello(opening) + "This is \(show.rawValue). " + words) }
         switch show {
@@ -197,7 +213,7 @@ struct DJSet { let title: String, songs: [Track], line: String }
         case .side:
             guard finds.count >= 3, mine.count >= 2 else { return nil }
             let new = Array(finds.prefix(3))
-            return set([mine[0], new[0].track, mine[1], new[1].track, new[2].track], "One of yours, then one that's new. We go from \(Self.lead(mine[0])) to \(new[0].artist.name), then \(Self.lead(mine[1])) to \(new[1].artist.name), with \(new[2].artist.name) to finish.")
+            return set([mine[0], new[0].track, mine[1], new[1].track, new[2].track], "One of yours, then one that's new. We go from \(Self.lead(mine[0])) to \(new[0].artist.name), then \(Self.lead(mine[1])) to \(new[1].artist.name), and \(new[2].artist.name) after that.")
         case .home:
             let old = yours(["dusted"]); guard old.count >= 3, finds.count >= 2 else { return nil }
             let new = Array(finds.prefix(2))
@@ -207,7 +223,7 @@ struct DJSet { let title: String, songs: [Track], line: String }
             let new = Array(all.prefix(4)); var songs = new.map(\.track); if let one = mine.first { songs.insert(one, at: 2) }
             return set(songs, "What's big in \(genre.name) right now, from artists you don't have yet: \(Self.names(new.map(\.artist.name))).\(mine.isEmpty ? "" : " Plus one of yours in the middle.")")
         case .ink:
-            let latest = crate.releases.filter { !heard.contains($0.uri) }.shuffled(); guard latest.count >= 2, finds.count >= 3 else { return nil }
+            let latest = crate.releases.filter { !heard.contains($0.uri) && !taken.contains($0.uri) }.shuffled(); guard latest.count >= 2, finds.count >= 3 else { return nil }
             let new = Array(finds.prefix(3))
             return set([latest[0], new[0].track, latest[1], new[1].track, new[2].track], "The latest from \(Self.names([Self.lead(latest[0]), Self.lead(latest[1])])), next to three artists you don't have yet: \(Self.names(new.map(\.artist.name))).")
         }

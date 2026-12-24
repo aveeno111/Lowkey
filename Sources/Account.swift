@@ -48,7 +48,7 @@ struct Sidebar: View {
                     }
                     .help(p.title)
                 }
-                RailHost(model: model, host: model.host).padding(.top, 6)
+                RailHost(model: model, host: model.host)
             }
             .padding(.horizontal, 8)
             Rectangle().fill(Ink.line).frame(height: 1).padding(.horizontal, 14).padding(.vertical, 10)
@@ -93,9 +93,9 @@ struct Sidebar: View {
 
             VStack(spacing: 2) {
                 ForEach(Self.places, id: \.title) { nav($0.title, $0.symbol, $0.screen) }
+                HostRow(model: model, host: model.host)
             }
             .padding(.horizontal, 8)
-            HostRow(model: model, host: model.host).padding(.horizontal, 8).padding(.top, 8)
 
             Rectangle().fill(Ink.line).frame(height: 1).padding(.horizontal, 18).padding(.vertical, 10)
 
@@ -179,7 +179,7 @@ struct Sidebar: View {
     }
 }
 
-/// Starts the DJ from any page. While it is on: click for a different set, or the cross to stop.
+/// Starts the DJ from any page, and looks like the places above it. While it is on: click for a different set, or the cross to stop.
 private struct HostRow: View {
     @ObservedObject var model: AppModel
     @ObservedObject var host: Host
@@ -187,43 +187,36 @@ private struct HostRow: View {
     @Environment(\.accessibilityReduceMotion) private var still
     private var ready: Bool { !(model.picks?.mixes.isEmpty ?? true) }
     var body: some View {
-        let detail = !host.active ? nil : hover && !host.speaking ? "Click for a different set" : host.setTitle.isEmpty ? "Finding new music" : host.speaking ? "Up next" : host.setTitle
-        Button { host.active ? model.changeSet() : model.startHost() } label: {
+        let on = host.active, detail = !on ? nil : hover && !host.speaking ? "Different set" : host.setTitle.isEmpty ? "Finding new music" : host.speaking ? "Up next" : host.setTitle
+        HoverRow(selected: false, height: 30, label: on ? "DJ is on, \(detail ?? ""). Get a different set" : "Start the DJ") { on ? model.changeSet() : model.startHost() } content: {
             HStack(spacing: 10) {
-                SoundBars(moving: host.active && !still && (host.speaking || model.now?.paused == false), color: Ink.accent).frame(width: 18, height: 16).frame(width: 20)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("DJ").font(.item).foregroundStyle(Ink.text)
-                    if let detail { Text(detail).font(.system(size: 11.5)).foregroundStyle(Ink.dim) }
-                }
-                .lineLimit(1)
+                SoundBars(moving: on && !still && (host.speaking || model.now?.paused == false), color: on ? Ink.accent : Ink.dim).frame(width: 15, height: 13).frame(width: 20)
+                Text("DJ").font(.item).foregroundStyle(on ? Ink.text : Ink.dim)
+                if let detail { Text(detail).font(.system(size: 11.5)).foregroundStyle(Ink.dim).lineLimit(1) }
                 Spacer(minLength: 0)
-                if host.active { Color.clear.frame(width: 22, height: 1) }     // room for the cross
+                if on { Color.clear.frame(width: 18, height: 1) }     // room for the cross
             }
-            .padding(.horizontal, 8).frame(height: host.active ? 46 : 36)
-            .background(Ink.accent.opacity(host.active ? 0.2 : hover ? 0.16 : 0.1), in: RoundedRectangle(cornerRadius: Radius.art)).contentShape(Rectangle())
+            .padding(.horizontal, 8)
         }
-        .buttonStyle(.plain).disabled(host.active ? host.speaking : !ready).opacity(host.active || ready ? 1 : 0.5)
-        .help(host.active ? "" : "Start the DJ").accessibilityLabel(host.active ? "DJ is on, \(detail ?? ""). Get a different set" : "Start the DJ")
+        .disabled(on ? host.speaking : !ready).opacity(on || ready ? 1 : 0.5).help(on ? "" : "Start the DJ")
         .overlay(alignment: .trailing) {
-            if host.active { IconButton(symbol: "xmark", label: "Stop the DJ", size: 11, box: 26) { model.stopHost() }.padding(.trailing, 6) }
+            if on { IconButton(symbol: "xmark", label: "Stop the DJ", size: 10, box: 24) { model.stopHost() }.padding(.trailing, 4) }
         }
         .onHover { hover = $0 }
     }
 }
 
-/// The host in the folded sidebar: click to start, click again to stop.
+/// The DJ in the folded sidebar: click to start, click again to stop.
 private struct RailHost: View {
     @ObservedObject var model: AppModel
     @ObservedObject var host: Host
     @Environment(\.accessibilityReduceMotion) private var still
     var body: some View {
-        let ready = host.active || !(model.picks?.mixes.isEmpty ?? true), title = host.active ? "Stop the DJ" : "Start the DJ"
-        Button { host.active ? model.stopHost() : model.startHost() } label: {
-            SoundBars(moving: host.active && !still && (host.speaking || model.now?.paused == false), color: Ink.accent).frame(width: 18, height: 16)
-                .frame(maxWidth: .infinity).frame(height: 40)
-                .background(Ink.accent.opacity(host.active ? 0.2 : 0.1), in: RoundedRectangle(cornerRadius: Radius.art)).contentShape(Rectangle())
+        let on = host.active, ready = on || !(model.picks?.mixes.isEmpty ?? true), title = on ? "Stop the DJ" : "Start the DJ"
+        HoverRow(selected: false, height: 36, label: title) { on ? model.stopHost() : model.startHost() } content: {
+            SoundBars(moving: on && !still && (host.speaking || model.now?.paused == false), color: on ? Ink.accent : Ink.dim).frame(width: 17, height: 15)
         }
-        .buttonStyle(.plain).disabled(!ready).opacity(ready ? 1 : 0.5).help(title).accessibilityLabel(title)
+        .disabled(!ready).opacity(ready ? 1 : 0.5).help(title)
     }
 }
 

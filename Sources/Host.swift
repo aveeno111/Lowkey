@@ -77,10 +77,9 @@ import SwiftUI
             guard !Task.isCancelled, active else { return }
             guard let set else { note("nothing left to play, DJ off"); stop(); failed(); return }
             upcoming = nil
-            await prepare(set.line, true)          // whatever is playing carries on until the line is ready
+            if !set.line.isEmpty { await prepare(set.line, true) }          // whatever is playing carries on until the line is ready
             guard !Task.isCancelled, active else { return }
-            pause()
-            await say(set.line)
+            if !set.line.isEmpty { pause(); await say(set.line) }
             guard !Task.isCancelled, active else { return }
             songs = set.songs; sawSet = false; current = nil; reached = 0; tries = 0; strangers = 0; lastSeen = nil; warmed = false; setTitle = set.title
             speaking = false; started(set); begin(set.songs)
@@ -91,7 +90,14 @@ import SwiftUI
     private func warmUp() {
         guard !warmed else { return }
         warmed = true; upcoming = plan(false)
-        if let next = upcoming?.line { warm = Task { await prepare(next, false) } }
+        if let next = upcoming?.line, !next.isEmpty { warm = Task { await prepare(next, false) } }
+    }
+
+    /// Plans the next set again, after a setting has changed.
+    func replan() {
+        guard active, !speaking else { return }
+        warm?.cancel(); upcoming = nil; warmed = false
+        if lastSeen?.paused == false { warmUp() }          // otherwise once something plays
     }
 
     /// The song of this set that `t` is. Spotify sometimes plays another release of it, with another address.

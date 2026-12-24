@@ -36,7 +36,22 @@ struct NowPlaying: Equatable {
 enum Screen: Hashable { case home, search, liked, playlists, albums, charts, radio, local, collection(Collection), artist(Artist), similar(Track), settings }
 
 /// Kept apart from AppModel so dragging the slider redraws only the slider.
-@MainActor final class VolumeState: ObservableObject { @Published var value = Prefs.volume }
+/// `value` is where the slider stands; `gain` is what the players are given.
+@MainActor final class VolumeState: ObservableObject { @Published var value = Prefs.volume; var gain: Double { Loud.gain(value) } }
+
+/// Ears hear loudness in steps of times, not of plus, so an even slider needs a curve: every tenth of the way is 6 dB, about 1.5 times as loud.
+enum Loud {
+    static let range = 1000.0            // full volume is this many times the bottom of the curve
+    static func gain(_ at: Double) -> Double {
+        let x = min(1, max(0, at))
+        return x >= 0.1 ? pow(range, x - 1) : x * 10 * pow(range, -0.9)          // the last bit runs straight down to silence
+    }
+    /// Where the slider has to stand for this gain.
+    static func position(_ gain: Double) -> Double {
+        let g = min(1, max(0, gain)), low = pow(range, -0.9)
+        return g >= low ? 1 + log(g) / log(range) : g / low / 10
+    }
+}
 
 struct AppError: LocalizedError { let message: String; var lostPlayer = false; var errorDescription: String? { message } }
 
@@ -73,8 +88,9 @@ enum Prefs {
         get { UserDefaults.standard.bool(forKey: "sidebarFolded") }
         set { UserDefaults.standard.set(newValue, forKey: "sidebarFolded") }
     }
+    /// Where the slider stands. Up to 1.1.2 "volume" held the plain gain, so that is turned into the place that sounds the same.
     static var volume: Double {
-        get { UserDefaults.standard.object(forKey: "volume") as? Double ?? 0.6 }
-        set { UserDefaults.standard.set(newValue, forKey: "volume") }
+        get { UserDefaults.standard.object(forKey: "volumeLevel") as? Double ?? (UserDefaults.standard.object(forKey: "volume") as? Double).map(Loud.position) ?? 0.8 }
+        set { UserDefaults.standard.set(newValue, forKey: "volumeLevel") }
     }
 }

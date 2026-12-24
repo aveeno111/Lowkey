@@ -59,7 +59,7 @@ Select **DJ** in the sidebar. It plays short sets, says what's coming, and mixes
 
 New artists come from the records your favourite artists share with other people, such as compilations, soundtracks and guest spots, and from the genre charts closest to your library. To know who is new to you, Lowkey reads your top songs, your 1,500 most recent liked songs and your own playlists about once a week, so the first start can take a little while. The results stay on this Mac.
 
-Choose the voice in Settings. ElevenLabs voices (Jessica is the default) need your own API key, pasted in Settings or saved as `ELEVENLABS_API_KEY` in a `.env` file in `~/Library/Application Support/Lowkey` or beside `Lowkey.app`, and the DJ's lines are sent to ElevenLabs. Without a key, the DJ uses a simpler voice. The voices made on this Mac use the open Kokoro model and run on your Mac; see `Voice/ABOUT.txt` for sources and licences.
+**How often the DJ talks**, in Settings, goes from every 5 songs to never. Choose the voice in Settings. ElevenLabs voices (Jessica is the default) need your own API key, pasted in Settings or saved as `ELEVENLABS_API_KEY` in a `.env` file in `~/Library/Application Support/Lowkey` or beside `Lowkey.app`, and the DJ's lines are sent to ElevenLabs. Without a key, the DJ uses a simpler voice. The voices made on this Mac use the open Kokoro model and run on your Mac; see `Voice/ABOUT.txt` for sources and licences.
 
 ## Audio settings
 Under Settings, **Fade between songs** and **DJ volume** work for everything. **Equaliser**, **Even out volume** and **Mono audio** work only for songs on this Mac, because Spotify gives other apps nothing but a volume control.

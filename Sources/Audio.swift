@@ -16,7 +16,10 @@ import SwiftUI
     @Published var eqOn: Bool { didSet { store(eqOn, "audioEQ") } }
     @Published var gains: [Double] { didSet { store(gains, "audioGains") } }
     @Published var hostLevel: Double { didSet { store(hostLevel, "audioHost") } }
-    var changed: () -> Void = {}
+    /// How many songs play between the DJ's introductions, 0 if the DJ never talks.
+    @Published var talkEvery: Int { didSet { if talkEvery != oldValue { store(talkEvery, "djTalkEvery"); talkChanged() } } }
+    static let talk = [5, 10, 15, 0]
+    var changed: () -> Void = {}, talkChanged: () -> Void = {}
     private let keep: Bool
 
     init(keep: Bool) {
@@ -26,6 +29,7 @@ import SwiftUI
         fade = min(12, max(0, get("audioFade", 0.0))); even = get("audioEven", false); mono = get("audioMono", false); eqOn = get("audioEQ", false)
         let g = get("audioGains", [Double](repeating: 0, count: 6)); gains = g.count == 6 ? g.map { min(Self.reach, max(-Self.reach, $0)) } : [0, 0, 0, 0, 0, 0]
         hostLevel = get("audioHost", 1.0)
+        let t = get("djTalkEvery", 5); talkEvery = Self.talk.contains(t) ? t : 5
     }
     private func store(_ v: Any, _ k: String) { if keep { UserDefaults.standard.set(v, forKey: k) }; changed() }
     var preset: String { Self.presets.first { $0.gains == gains }?.name ?? "Custom" }
@@ -190,6 +194,9 @@ struct AudioSettings: View {
             }
             row("DJ volume", "How loud your DJ is compared with the music.") {
                 Picker("DJ volume", selection: $audio.hostLevel) { Text("Quieter").tag(0.6); Text("Normal").tag(1.0); Text("Louder").tag(1.6) }.pickerStyle(.segmented).labelsHidden().fixedSize()
+            }
+            row("How often the DJ talks", audio.talkEvery == 0 ? "Your DJ picks the music without saying anything." : "About every \(audio.talkEvery) songs. A change starts with the next set.") {
+                Picker("How often the DJ talks", selection: $audio.talkEvery) { Text("Often").tag(5); Text("Less").tag(10); Text("Rarely").tag(15); Text("Never").tag(0) }.pickerStyle(.segmented).labelsHidden().fixedSize()
             }
             row("Streaming quality", "Spotify sets this for players like Lowkey, and it can't be changed here.") { Text("Automatic").font(.item).foregroundStyle(Ink.text) }
             Rectangle().fill(Ink.line).frame(height: 1)
