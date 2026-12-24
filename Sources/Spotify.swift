@@ -540,6 +540,8 @@ struct KeychainTokenStore: TokenStore {
         return json
     }
 
+    /// Seconds between tries when Spotify's servers fail, which often lasts only a moment.
+    nonisolated(unsafe) static var pauses = [0.7, 2, 5]
     @discardableResult
     private func send(_ method: String, _ path: String, _ query: [(String, String)] = [], body: [String: Any]? = nil,
                       purpose: Purpose = .general) async throws -> Data {
@@ -551,7 +553,7 @@ struct KeychainTokenStore: TokenStore {
         } else if method != "GET" {
             request.httpBody = Data()       // sends Content-Length: 0
         }
-        var retried = false
+        var retried = false, pauses = method == "POST" ? [] : Self.pauses[...]        // a repeated POST could add a song twice
         while true {
             let token = try await auth.accessToken()
             request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
@@ -562,6 +564,9 @@ struct KeychainTokenStore: TokenStore {
                 retried = true
                 auth.reject(token)
                 continue
+            }
+            if (500..<600).contains(http.statusCode), let wait = pauses.popFirst() {
+                try await Task.sleep(nanoseconds: UInt64(wait * 1e9)); continue
             }
             throw Self.failure(http, JSON(data)["error"], purpose)
         }
@@ -588,6 +593,8 @@ struct KeychainTokenStore: TokenStore {
             return AppError(message: error["reason"].string == "QUOTA_EXCEEDED"
                 ? "This app has used up its Spotify request quota. Try again in \(wait)."
                 : "Spotify is limiting requests. Try again in \(wait).")
+        case (500..<600, _):
+            return AppError(message: "Spotify's servers are having trouble (error \(http.statusCode)). Try again in a few minutes.", outage: true)
         default:
             return AppError(message: "Spotify couldn't do that (error \(http.statusCode)). Try again shortly.")
         }

@@ -48,7 +48,7 @@ enum Loud {
     static func gain113(_ at: Double) -> Double { let x = min(1, max(0, at)); return x >= 0.1 ? pow(1000, x - 1) : x * 10 * pow(1000, -0.9) }
 }
 
-struct AppError: LocalizedError { let message: String; var lostPlayer = false; var errorDescription: String? { message } }
+struct AppError: LocalizedError { let message: String; var lostPlayer = false, outage = false; var errorDescription: String? { message } }
 
 enum Prefs {
     /// Dark unless chosen otherwise.

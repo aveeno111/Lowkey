@@ -147,7 +147,7 @@ import Foundation
     }
 
     func signOut() {
-        stopHost(); quiet(); checked = []; turn += 1; picking = false; saver?.cancel(); checkup?.cancel(); resting = nil; place = nil; source = nil; if !demo { Place.forget() }
+        letGo(); libraryRetry?.cancel(); stopHost(); quiet(); checked = []; turn += 1; picking = false; saver?.cancel(); checkup?.cancel(); resting = nil; place = nil; source = nil; if !demo { Place.forget() }
         loadTask?.cancel(); engine?.stop(); engine = nil; discord.update(nil); auth.signOut()
         signedIn = false; busy = false; playerReady = false; now = nil; userName = ""; userPicture = nil; userID = ""; owners = [:]; notice = nil; naming = nil
         playlists = []; albums = []; tracks = []; results = .init(); savedURIs = []; queue = []; queueOpen = false; recents = []; if !demo { Prefs.recents = [] }; playingCollection = nil
@@ -166,13 +166,14 @@ import Foundation
         e.onReady = { [weak self] in self?.playerReady = $0 }
         e.onError = { [weak self] in self?.error = $0 }
         e.onState = { [weak self] in self?.stateChanged($0) }
+        e.onSilent = { [weak self] in self?.soundFailed() }
         engine = e
         if resting == nil, now == nil, let p = Place.load() { place = p; rest(p); checkHearts([p.track]) }
         saver?.cancel()
         saver = Task { [weak self] in
             while !Task.isCancelled { try? await Task.sleep(nanoseconds: 15_000_000_000); if self?.now?.paused == false { self?.remember() } }
         }
-        perform { [self] in let me = try await api.profile(); userID = me.id; userName = me.name; userPicture = me.picture; if picks != nil { fillCrate() } }
+        loadProfile()
         loadLibrary()
         loadScreen()
     }
@@ -184,21 +185,44 @@ import Foundation
 
     private func report(_ e: Error) {
         if (e as? URLError)?.code == .cancelled { return }
+        let outage = (e as? AppError)?.outage == true
+        if outage, holding != nil { return }            // already told, and being tried again
         error = e.localizedDescription
+        if outage { outageNote = error }
         if (e as? AppError)?.lostPlayer == true { engine?.reconnect() }       // ready for the next try
         if signedIn && !auth.hasSession { signOut(); error = e.localizedDescription }
     }
 
     // MARK: browsing
-    func loadLibrary() {
-        library = .loading
+    private func loadProfile() {
+        perform { [self] in
+            // When Spotify is down the library says so, and asks for the name again once it loads.
+            let me: (id: String, name: String, picture: URL?)
+            do { let p = try await api.profile(); me = (p.id, p.name, p.picture) } catch { if (error as? AppError)?.outage == true { return }; throw error }
+            userID = me.id; userName = me.name; userPicture = me.picture; if picks != nil { fillCrate() }
+        }
+    }
+    /// If Spotify's servers or the connection are down, it tries again by itself until the library is there.
+    func loadLibrary(again: Int = 0) {
+        libraryRetry?.cancel()
+        if again == 0 { library = .loading }
         perform { [self] in
             do {
                 async let p = api.playlists(), a = api.savedAlbums()
                 let mine = try await p
                 albums = try await a; keep(mine); library = .loaded
+                if let outageNote, error == outageNote { error = nil }
+                if userID.isEmpty { loadProfile() }          // in case Spotify was down at first
                 loadPicks()
-            } catch { library = .failed; throw error }
+            } catch {
+                library = .failed
+                guard signedIn, error is URLError || (error as? AppError)?.outage == true, (error as? URLError)?.code != .cancelled else { throw error }
+                libraryRetry = Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: UInt64(Self.libraryWaits[min(again, Self.libraryWaits.count - 1)] * 1e9))
+                    if !Task.isCancelled, let self, signedIn { loadLibrary(again: again + 1) }
+                }
+                if again == 0 { throw error }
+            }
         }
     }
     /// Shows the saved suggestions at once and makes new ones when they are half a day old.
@@ -614,10 +638,12 @@ import Foundation
         if demo { now?.positionMs = now?.position(at: Date()) ?? 0; now?.stamp = Date(); now?.paused.toggle(); return }
         if resting != nil { pickUp(); return }
         let starts = now?.paused != false
+        letGo(); wanted = starts
         engine?.toggle()
         if starts { makeSureItResumes() }
     }
     func next() {
+        if resting == nil { letGo(); wanted = true }
         if resting != nil { pickUp(1) } else if localPlayer.active { localPlayer.next() } else if radio.active { stepRadio(1) } else if host.active { skipInSet() } else { engine?.next() }
     }
     /// Skipping while the DJ is on. Spotify sometimes stops instead of moving on, so this makes sure the next song really plays.
@@ -633,7 +659,7 @@ import Foundation
         engine?.activate(); engine?.next()
         makeSureItPlays(left, old: now?.track.uri, patience: 1.5)
     }
-    func previous() { if resting != nil { pickUp(-1) } else if localPlayer.active { localPlayer.previous() } else if radio.active { stepRadio(-1) } else { engine?.previous() } }
+    func previous() { if resting == nil { letGo(); wanted = true }; if resting != nil { pickUp(-1) } else if localPlayer.active { localPlayer.previous() } else if radio.active { stepRadio(-1) } else { engine?.previous() } }
     private func stepRadio(_ by: Int) { radio.step(by); if let s = radio.station { stations.played(s) } }
     func seek(toMs ms: Int) {
         guard now?.track.isRadio != true else { return }
@@ -679,6 +705,7 @@ import Foundation
             if resting == nil, now != nil { remember(); if let place { rest(place) } else { now = nil; fader.update(nil); discord.update(nil) } }
             return
         }
+        if waiting, resting != nil { return }        // the song that made no sound, on its way out
         let changed = n.track.uri != now?.track.uri || resting != nil
         resting = nil; now = n; fader.update(n); remember()
         if !host.speaking { discord.update(n) }
@@ -722,6 +749,7 @@ import Foundation
             p.shuffle = false; p.repeatMode = 0
         }
         let ms = step == 0 ? p.positionMs : 0
+        if !retrying { var a = p; a.positionMs = ms; aimed = (a, Date()) }
         switch p.source {
         case .station(let s): play(s, from: [s])
         case .local(let uris):
@@ -756,10 +784,57 @@ import Foundation
         }
     }
 
+    // MARK: when Spotify sends no sound
+    /// Songs come locked, and when Spotify's servers don't hand out the key its player counts on in silence. So the song is stopped where
+    /// it was and tried again, less and less often, until there is sound or the listener does something else.
+    static var waits: [Double] = [5, 15, 30, 60, 60, 60, 60, 60] + Array(repeating: 120, count: 12), settled = 32.0        // a key that never comes takes 20 seconds to fail
+    static var libraryWaits: [Double] = [10, 20, 40, 60]
+    static let silent = "Spotify's servers aren't letting songs play right now. Lowkey will keep trying and carry on from here."
+    static let gaveUp = "Spotify's servers still aren't letting songs play. Your place is saved, so press play to try again."
+    private var holding: (place: Place, tries: Int)?, waiting = false, retrying = false, wanted = true, lull: Task<Void, Never>?
+    private var aimed: (place: Place, at: Date)?, outageNote: String?, libraryRetry: Task<Void, Never>?
+
+    private func soundFailed() {
+        guard signedIn, !localPlayer.active, !radio.active, !host.speaking else { return }
+        guard resting == nil, let n = now else { if holding == nil, !waiting { error = "Spotify couldn't play that song." }; return }
+        remember()
+        if holding != nil { holding!.tries += 1 } else {
+            guard var p = place, p.track.uri == n.track.uri else { error = "Spotify couldn't play that song."; return }
+            if let a = aimed, a.place.track.uri == p.track.uri, Date().timeIntervalSince(a.at) < 40 { p.positionMs = a.place.positionMs }
+            else if p.positionMs < 30_000 { p.positionMs = 0 }          // those seconds were silent
+            holding = (p, 0)
+        }
+        hold()
+    }
+    private func hold() {
+        guard let h = holding else { return }
+        turn += 1; picking = false; starting?.cancel(); checkup?.cancel(); lull?.cancel()
+        waiting = true; rest(h.place); place = h.place; h.place.save()
+        engine?.reconnect()             // told only to pause, Spotify's player goes on trying one song after another
+        guard wanted, h.tries < Self.waits.count else { let told = wanted; letGo(); waiting = true; if told { error = Self.gaveUp }; return }
+        error = Self.silent
+        lull = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(Self.waits[h.tries] * 1e9))
+            guard !Task.isCancelled, let self else { return }
+            guard resting != nil, !localPlayer.active, !radio.active else { letGo(); return }
+            // After failing twice it may be only this song, so the next one gets a turn.
+            waiting = false; retrying = true; pickUp(h.tries == 2 && !host.active ? 1 : 0); retrying = false
+            try? await Task.sleep(nanoseconds: UInt64(Self.settled * 1e9))
+            guard !Task.isCancelled else { return }
+            if resting != nil { holding?.tries += 1; hold() } else { letGo() }
+        }
+    }
+    /// The sound is back, or the listener chose something else.
+    private func letGo() {
+        lull?.cancel(); lull = nil; holding = nil; waiting = false
+        if error == Self.silent || error == Self.gaveUp { error = nil }
+    }
+
     // MARK: keeping Spotify's player alive
     /// Runs a command on the player. Waits for it to start, and starts it again if Spotify has lost it. A later command replaces one that is still waiting.
     private func onDevice(_ work: @escaping @MainActor (String) async throws -> Void) {
-        turn += 1; checkup?.cancel()
+        turn += 1; checkup?.cancel(); wanted = true
+        if !retrying { if waiting { tell("Trying Spotify again") }; letGo() }
         let mine = turn
         perform { [self] in
             defer { if mine == turn { picking = false } }
@@ -798,7 +873,7 @@ import Foundation
             engine?.reconnect(); pickUp()
         }
     }
-    func slept() { remember(); asleep = true; asleepSince = Date() }
+    func slept() { letGo(); remember(); asleep = true; asleepSince = Date() }
     func woke() {
         guard asleep else { return }
         asleep = false

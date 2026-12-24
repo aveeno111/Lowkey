@@ -6,6 +6,7 @@ import WebKit
     var onReady: ((Bool) -> Void)?
     var onError: ((String) -> Void)?
     var onState: ((NowPlaying?) -> Void)?
+    var onSilent: (() -> Void)?         // a song couldn't be played, though Spotify may go on as if it were
     private(set) var deviceID: String?
 
     private let auth: SpotifyAuth
@@ -138,7 +139,7 @@ import WebKit
         case "authentication_error" where tries < 2 && deviceID == nil: refused = true; reload(after: 5)
         case "authentication_error": refused = true; watch?.cancel(); onError?("Spotify didn't accept the sign-in for playback. Try signing out and in again.")
         case "playback_error" where text.contains("no list was loaded"): break      // nothing has been played yet, so nothing went wrong
-        case "playback_error": onError?("Spotify couldn't play that track. \(text)")
+        case "playback_error": onSilent?()
         case "initialization_error": onError?("The Spotify player couldn't start. \(text)")
         default: break
         }

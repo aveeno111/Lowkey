@@ -441,7 +441,7 @@ private struct EmptyLibrary: View {
                     Button("Search for music") { model.open(.search) }.buttonStyle(PillButton(primary: true))
                 }
             } else if model.library == .failed {
-                Notice(symbol: "wifi.exclamationmark", title: "Couldn't load your library", text: "Check your connection, then try again.") {
+                Notice(symbol: "wifi.exclamationmark", title: "Couldn't load your library", text: "Spotify or your connection may be down. Lowkey will keep trying.") {
                     Button("Try again") { model.loadLibrary() }.buttonStyle(PillButton(primary: true))
                 }
             } else { Text("Loading your library").font(.item).foregroundStyle(Ink.dim).padding(.horizontal, margin) }
