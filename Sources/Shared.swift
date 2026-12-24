@@ -39,18 +39,13 @@ enum Screen: Hashable { case home, search, liked, playlists, albums, charts, rad
 /// `value` is where the slider stands; `gain` is what the players are given.
 @MainActor final class VolumeState: ObservableObject { @Published var value = Prefs.volume; var gain: Double { Loud.gain(value) } }
 
-/// Ears hear loudness in steps of times, not of plus, so an even slider needs a curve: every tenth of the way is 6 dB, about 1.5 times as loud.
+/// Ears hear loudness in steps of times, not of plus, so an even slider needs a curve. Halfway is a quarter of full, a bit under half as loud to the ear.
 enum Loud {
-    static let range = 1000.0            // full volume is this many times the bottom of the curve
-    static func gain(_ at: Double) -> Double {
-        let x = min(1, max(0, at))
-        return x >= 0.1 ? pow(range, x - 1) : x * 10 * pow(range, -0.9)          // the last bit runs straight down to silence
-    }
+    static func gain(_ at: Double) -> Double { let x = min(1, max(0, at)); return x * x }
     /// Where the slider has to stand for this gain.
-    static func position(_ gain: Double) -> Double {
-        let g = min(1, max(0, gain)), low = pow(range, -0.9)
-        return g >= low ? 1 + log(g) / log(range) : g / low / 10
-    }
+    static func position(_ gain: Double) -> Double { min(1, max(0, gain)).squareRoot() }
+    /// What 1.1.3 played at this place on its slider, which was much quieter.
+    static func gain113(_ at: Double) -> Double { let x = min(1, max(0, at)); return x >= 0.1 ? pow(1000, x - 1) : x * 10 * pow(1000, -0.9) }
 }
 
 struct AppError: LocalizedError { let message: String; var lostPlayer = false; var errorDescription: String? { message } }
@@ -90,7 +85,13 @@ enum Prefs {
     }
     /// Where the slider stands. Up to 1.1.2 "volume" held the plain gain, so that is turned into the place that sounds the same.
     static var volume: Double {
-        get { UserDefaults.standard.object(forKey: "volumeLevel") as? Double ?? (UserDefaults.standard.object(forKey: "volume") as? Double).map(Loud.position) ?? 0.8 }
-        set { UserDefaults.standard.set(newValue, forKey: "volumeLevel") }
+        get {
+            let d = UserDefaults.standard
+            if let v = d.object(forKey: "volumeSlider") as? Double { return v }
+            // Older versions: keep the loudness, and let the slider move.
+            if let v = d.object(forKey: "volumeLevel") as? Double { return Loud.position(Loud.gain113(v)) }
+            return (d.object(forKey: "volume") as? Double).map(Loud.position) ?? 0.7
+        }
+        set { UserDefaults.standard.set(newValue, forKey: "volumeSlider") }
     }
 }
