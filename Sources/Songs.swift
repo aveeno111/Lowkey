@@ -68,7 +68,7 @@ struct BackLink: View {
 
 // MARK: long titles
 /// One line that slides along when it doesn't fit. The system's compositor moves it, so the app does no work per frame,
-/// and it rests while the window can't be seen or Reduce Motion is on.
+/// and it rests while another app is in use, the window can't be seen or Reduce Motion is on.
 struct ScrollingText: NSViewRepresentable {
     let text: String, font: NSFont, color: Color
     var wait = 2.5, held = false
@@ -85,23 +85,36 @@ struct ScrollingText: NSViewRepresentable {
     final class Strip: NSView {
         static let gap: CGFloat = 44, speed: CGFloat = 32         // points, and points a second
         private let belt = CALayer(), copies = [CATextLayer(), CATextLayer()], fade = CAGradientLayer()
-        private var text = "", natural: CGFloat = 0, wait = 2.5, state = "", watch: NSObjectProtocol?
+        private var text = "", natural: CGFloat = 0, wait = 2.5, state = "", watch: [NSObjectProtocol] = []
         override init(frame: NSRect) {
             super.init(frame: frame); wantsLayer = true; layer?.masksToBounds = true
             layer?.addSublayer(belt); copies.forEach { belt.addSublayer($0) }
             fade.colors = [NSColor.black.cgColor, NSColor.black.cgColor, NSColor.clear.cgColor]; fade.startPoint = CGPoint(x: 0, y: 0.5); fade.endPoint = CGPoint(x: 1, y: 0.5)
         }
         required init?(coder: NSCoder) { fatalError() }
-        deinit { if let watch { NotificationCenter.default.removeObserver(watch) } }
+        deinit { watch.forEach(NotificationCenter.default.removeObserver) }
+        /// Whether Lowkey is the app in use.
+        static var inUse: () -> Bool = { NSApp.isActive }
         override func hitTest(_ p: NSPoint) -> NSView? { nil }      // clicks belong to what's around it
         var sliding: Bool { belt.animation(forKey: "slide") != nil }
 
         func show(_ t: String, _ f: NSFont, _ c: NSColor, _ wait: Double) {
             text = t; self.wait = wait; natural = ScrollingText.width(t, f)
-            let s = NSAttributedString(string: t, attributes: [.font: f, .foregroundColor: c])
-            still { copies.forEach { $0.string = s } }
-            refresh()
+            look = [.font: f, .foregroundColor: c]; write(); refresh()
         }
+        /// A text layer that shortens its own text draws it out of place, so a title at rest is shortened here.
+        private var look: [NSAttributedString.Key: Any] = [:], room: CGFloat?
+        private func write() {
+            var t = text
+            if let room, let f = look[.font] as? NSFont {
+                var low = 0, high = text.count          // the most letters that fit with the dots
+                while low < high { let mid = (low + high + 1) / 2; if ScrollingText.width(Self.cut(text, mid), f) <= room { low = mid } else { high = mid - 1 } }
+                t = Self.cut(text, low)
+            }
+            let s = NSAttributedString(string: t, attributes: look)
+            still { copies.forEach { $0.string = s } }
+        }
+        private static func cut(_ t: String, _ n: Int) -> String { t.prefix(n).trimmingCharacters(in: .whitespaces) + "…" }
         /// Stops where it is while the pointer is on it, so a name can be clicked, then carries on from there.
         private var held = false, onHold: (CGFloat) -> Void = { _ in }
         func hold(_ h: Bool, _ told: @escaping (CGFloat) -> Void) {
@@ -124,20 +137,25 @@ struct ScrollingText: NSViewRepresentable {
         override func viewDidChangeBackingProperties() { super.viewDidChangeBackingProperties(); refresh() }
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
-            if let watch { NotificationCenter.default.removeObserver(watch) }
-            watch = window.map { w in NotificationCenter.default.addObserver(forName: NSWindow.didChangeOcclusionStateNotification, object: w, queue: .main) { [weak self] _ in self?.refresh() } }
+            watch.forEach(NotificationCenter.default.removeObserver); watch = []
+            if let window {
+                for (name, from) in [(NSWindow.didChangeOcclusionStateNotification, window as AnyObject), (NSApplication.didBecomeActiveNotification, NSApp), (NSApplication.didResignActiveNotification, NSApp)] {
+                    watch.append(NotificationCenter.default.addObserver(forName: name, object: from, queue: .main) { [weak self] _ in self?.refresh() })
+                }
+            }
             refresh()
         }
         private func refresh() {
             let long = natural > bounds.width + 1 && bounds.width > 0
-            let go = long && window?.occlusionState.contains(.visible) == true && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            let used = Self.inUse() || window is NSPanel          // the menu bar player opens without making Lowkey the app in use
+            let go = long && used && window?.occlusionState.contains(.visible) == true && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
             let scale = window?.backingScaleFactor ?? 2, now = "\(text)|\(bounds.size)|\(go)|\(scale)|\(natural)"
             guard now != state || (go && !sliding) else { return }
-            state = now
+            state = now; room = long && !go ? bounds.width : nil; write()
             still {
                 belt.removeAnimation(forKey: "slide"); belt.speed = 1; belt.timeOffset = 0; belt.beginTime = 0; belt.frame = bounds
                 for (i, c) in copies.enumerated() {
-                    c.contentsScale = scale; c.truncationMode = go ? .none : .end; c.isHidden = i == 1 && !go
+                    c.contentsScale = scale; c.isHidden = i == 1 && !go
                     c.frame = CGRect(x: CGFloat(i) * (natural + Self.gap), y: 0, width: go ? natural : bounds.width, height: bounds.height)
                 }
                 fade.frame = bounds; fade.locations = [0, NSNumber(value: Double(max(0, 1 - 16 / max(1, bounds.width)))), 1]
